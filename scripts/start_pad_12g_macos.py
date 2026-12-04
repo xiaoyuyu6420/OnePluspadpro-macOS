@@ -15,14 +15,14 @@ from install_pad_ufs import (LOCAL_SERIAL, LOCAL_STORAGE, add_boot_candidate_opt
 from prepare_pad_ufs_gpt import ROOT, PadRecoveryADB, require
 
 
-def installed_boot(paths=None, carrier_image=None):
+def installed_boot(paths=None, carrier_image=None, *, storage=LOCAL_STORAGE, serial=LOCAL_SERIAL,
+                   require_matching_boot=True):
     """Return the local Boot image, its installed receipt and the UEFI carrier after matching them."""
-    local = ROOT / 'out/caihong-12g'
-    folder = LOCAL_STORAGE / 'plan-100g'
-    plan, split = require_local_plan(folder)
-    receipt = read_json(LOCAL_STORAGE / 'seed-install.json')
-    adb = PadRecoveryADB(LOCAL_SERIAL)
-    require(receipt['serial'] == adb.serial and receipt['gpt_sha256'] == split['gpt_sha256']
+    local = storage.parent
+    folder = storage / 'plan-100g'
+    plan, split = require_local_plan(folder, storage=storage, serial=serial)
+    receipt = read_json(storage / 'seed-install.json')
+    require(receipt['serial'] == serial and receipt['gpt_sha256'] == split['gpt_sha256']
             and receipt.get('all_three_volumes_verified')
             and all(receipt['images'][name]['readback_verified']
                     for name in ('unixnu-boot', 'unixnu-root', 'unixnu-data')),
@@ -31,10 +31,12 @@ def installed_boot(paths=None, carrier_image=None):
     require(profile in ('gop', 'a750'), 'unrecognized installed local Boot profile')
     image, payload, kernel = boot_candidate(paths, graphics=profile == 'a750')
     _, digest, _ = validate_boot_image(image, payload, kernel, 'graphics-console-trace')
-    require(payload['serial'] == adb.serial and digest == receipt['images']['unixnu-boot']['sha256']
-            and kernel['kernel_sha256'] == receipt['boot_kernel_sha256']
-            and kernel['data_volume_uuid'].upper() == receipt['data_volume_uuid'],
-            'installed Boot, kernel and Data volume do not match')
+    require(payload['serial'] == serial and kernel['data_volume_uuid'].upper() == receipt['data_volume_uuid'],
+            'candidate belongs to another tablet or Data volume')
+    if require_matching_boot:
+        require(digest == receipt['images']['unixnu-boot']['sha256']
+                and kernel['kernel_sha256'] == receipt['boot_kernel_sha256'],
+                'installed Boot and kernel do not match the candidate')
     carrier = carrier_image if carrier_image is not None else local / 'uefi/ufs-desktop/boot.img'
     record = read_json(carrier.with_name('boot.json'))
     boot_partition, = (partition for partition in plan['layout']['partitions']
@@ -43,11 +45,11 @@ def installed_boot(paths=None, carrier_image=None):
     require(data.startswith(b'ANDROID!') and len(data) == record['image_bytes']
             and hashlib.sha256(data).hexdigest() == record['image_sha256']
             and record['header_version'] == 4 and record['ramdisk_bytes'] == 0
-            and record.get('bound_serial', '').lower() == adb.serial
+            and record.get('bound_serial', '').lower() == serial.lower()
             and record.get('bound_partition_guid_in_dxe', '').lower() == boot_partition['guid'].lower()
             and record['boot_storage'] == 'UFS LUN 0' and record['handoff_watchdog']['mode'] == 'boot',
             'the temporary carrier differs from the local direct-UFS firmware')
-    return SimpleNamespace(local=local, folder=folder, plan=plan, receipt=receipt, profile=profile,
+    return SimpleNamespace(local=local, serial=serial, folder=folder, plan=plan, receipt=receipt, profile=profile,
                            image=image, payload=payload, kernel=kernel, digest=digest,
                            carrier=carrier, record=record)
 
@@ -77,10 +79,20 @@ def boot_folder(boot, name, **report):
     moment = datetime.now(timezone.utc)
     trace = boot.local / 'boots' / moment.strftime('%Y%m%dT%H%M%SZ')
     trace.mkdir(parents=True, exist_ok=False)
-    report.update(serial='!!!!!!!!', requested_at=moment.isoformat(), carrier_sha256=boot.record['image_sha256'],
+    report.update(serial=boot.serial, requested_at=moment.isoformat(), carrier_sha256=boot.record['image_sha256'],
                   boot_volume_sha256=boot.digest, kernel_sha256=boot.kernel['kernel_sha256'], boot_profile=boot.profile)
     (trace / name).write_text(json.dumps(report, indent=2) + '\n')
     return trace
+
+
+def boot_temporary(adb, boot):
+    fastboot = fastboot_identity(adb)
+    result = subprocess.run(fastboot + ['boot', str(boot.carrier)], capture_output=True, text=True, timeout=90)
+    print(result.stdout + result.stderr)
+    boot_folder(boot, 'fastboot.json', fastboot_returncode=result.returncode,
+                fastboot_log=result.stdout + result.stderr, persistent_android_boot_written=False,
+                macos_desktop_observed=False)
+    result.check_returncode()
 
 
 def main():
@@ -102,13 +114,7 @@ def main():
         content = boot_content_identity(boot.image, boot.payload)
         require(live_boot_matches(adb, guard, content, recovery=recovery),
                 'live Boot content differs from the requested candidate; install the matching image before restarting')
-        fastboot = fastboot_identity(adb)
-        result = subprocess.run(fastboot + ['boot', str(boot.carrier)], capture_output=True, text=True, timeout=90)
-        print(result.stdout + result.stderr)
-        boot_folder(boot, 'fastboot.json', fastboot_returncode=result.returncode,
-                    fastboot_log=result.stdout + result.stderr, persistent_android_boot_written=False,
-                    macos_desktop_observed=False)
-        result.check_returncode()
+        boot_temporary(adb, boot)
     finally:
         lock.unlink()
     print('The bound bootloader accepted the temporary image. Waiting for a runtime observation.')

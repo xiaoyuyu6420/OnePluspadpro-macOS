@@ -56,14 +56,19 @@ def board_recovery_script():
     return text.replace(guard, recovery_guard() + " || stop 'pinned, decrypted OPD2404 recovery required'")
 
 
-class PadRecoveryADB(ADB):
+class BoundPadADB(ADB):
+    def __init__(self, serial):
+        self.executable = 'adb'
+        self.serial = serial
+
+
+class PadRecoveryADB(BoundPadADB):
     def __init__(self, expected_serial='????????'):
         binding = json.loads((ROOT / 'device.json').read_text())
         require(expected_serial in ('????????', '!!!!!!!!') and
                 binding['adb_serial'] == binding['fastboot_serial'] == expected_serial and
                 expected_serial not in binding['excluded_serials'], 'Recovery plan and target tablet differ')
-        self.executable = 'adb'
-        self.serial = binding['adb_serial']
+        super().__init__(binding['adb_serial'])
 
 
 class PadSplitPlan(GPT):

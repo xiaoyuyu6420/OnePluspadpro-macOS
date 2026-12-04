@@ -237,11 +237,11 @@ def local_boot_candidate(graphics):
     return image, payload, kernel
 
 
-def require_local_plan(folder):
+def require_local_plan(folder, *, storage=LOCAL_STORAGE, serial=LOCAL_SERIAL):
     plan = read_json(folder / 'plan.json')
-    split = read_json(LOCAL_STORAGE / 'installed-layout.json')
+    split = read_json(storage / 'installed-layout.json')
     info = plan['identity']
-    require(split['serial'] == info['hardware_serial'] == LOCAL_SERIAL and split['verified_against_device'] and
+    require(split['serial'] == info['hardware_serial'] == serial and split['verified_against_device'] and
             (info['disk'], info['sector'], info['total_bytes']) == ('/dev/block/sda', 4096, 251108786176),
             'the local split has no successful device readback')
     copies = [(folder / f'gpt-{side}.after').read_bytes() for side in ('primary', 'backup')]
@@ -424,16 +424,17 @@ def write_android_boot(adb, image, guard, digest):
                        capture_output=True, timeout=10)
 
 
-def update_local_boot(folder, paths=None, *, graphics=True):
+def update_local_boot(folder, paths=None, *, graphics=True, storage=LOCAL_STORAGE, adb=None,
+                      allow_recovery=True):
     """Update only unixnu-boot and record the candidate after physical readback."""
-    plan, split = require_local_plan(folder)
-    adb = PadRecoveryADB(LOCAL_SERIAL)
+    adb = adb if adb is not None else PadRecoveryADB(LOCAL_SERIAL)
+    plan, split = require_local_plan(folder, storage=storage, serial=adb.serial)
     image, payload, kernel = boot_candidate(paths, graphics=graphics)
     _, digest, _ = validate_boot_image(image, payload, kernel, 'graphics-console-trace')
     require(payload['serial'] == adb.serial and payload['cpu_count'] == payload['configured_cpu_count'] == 8,
             'Boot payload is for a different tablet or CPU configuration')
     content = boot_content_identity(image, payload)
-    receipt = LOCAL_STORAGE / 'seed-install.json'
+    receipt = storage / 'seed-install.json'
     lock = receipt.with_suffix('.lock')
     with lock.open('x') as handle:
         handle.write(adb.serial + '\n')
@@ -446,6 +447,7 @@ def update_local_boot(folder, paths=None, *, graphics=True):
         mode = adb.run('get-state', capture_output=True, text=True).stdout.strip()
         require(mode in ('device', 'recovery'), 'the bound tablet must be in Android or OrangeFox')
         recovery = mode == 'recovery'
+        require(allow_recovery or not recovery, 'ColorOS stopped before the Boot update')
         guard, start, boot_id = local_boot_guard(adb, folder, plan, recovery=recovery)
         already_installed = live_boot_matches(adb, guard, content, recovery=recovery)
         if already_installed:

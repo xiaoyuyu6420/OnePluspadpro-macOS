@@ -5,6 +5,7 @@
 12 GB / 256 GB 实机已进入 macOS 27.3 桌面。核对过原生 16 KiB 页、8 核、约 10.36 GiB 可用内存、3000×2120 120 Hz DPU 直出、Adreno 750 Metal、Wi-Fi、官方磁吸键盘和触控板。本项目仍处于开发阶段。桌面动画有掉帧，持续负载下温度与功耗偏高，IRIS33 视频硬解尚未通过。144 Hz、整机休眠与更多外设仍待验收。
 
 - [实机结果、源码入口和回退](HANDOFF.md)
+- [从 Android 一键启动或更新已安装的 macOS](INSTALL.md)
 - [Linux 构建输入、上游提交和复现缺口](BUILD-INPUTS.md)
 - [板级移植记录](porting.toml)
 
@@ -18,4 +19,4 @@
 - **存储与外设**。UFS、Novatek 触控、HID、Wi-Fi、蓝牙和 USB 分别复用或适配下列 UniXNU 组件。 [ShengUfs](https://github.com/UniXNU/ShengUfs) · [ShengNovatekTouch](https://github.com/UniXNU/ShengNovatekTouch) · [ShengHidInput](https://github.com/UniXNU/ShengHidInput) · [Ath12kWifi](https://github.com/UniXNU/Ath12kWifi) · [QcaBluetooth](https://github.com/UniXNU/QcaBluetooth) · [QcomDwc3](https://github.com/UniXNU/QcomDwc3)
 - **视频解码与面板**。IRIS33 适配引用 Linux IRIS 驱动，并保留 Qualcomm Innovation Center 与 The Linux Foundation 在 HFI 头文件中的版权声明。面板时序和 DSI 接口参考一加公开的 SM8650 显示驱动。 [Linux IRIS 修订与文件来源](BUILD-INPUTS.md#linux-iris33-输入) · [厂商 HFI 头文件](package/iris33/vendor/) · [OnePlusOSS SM8650 显示驱动](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8650/tree/0a4a245d2786bf25a9683cfc3839d6ee5b8562e4/vendor/qcom/opensource/display-drivers)
 
-板级项目采用 [BSD-2-Clause-Patent](LICENSE)。NativeMetal 源码和 IRIS 文件按各自的 SPDX 声明使用 MIT 或 [GPL-2.0-only](LICENSES/GPL-2.0-only.txt)，Mesa 原有的 [MIT 声明](drivers/PadNativeMetal/cpp/pm4-a740/third_party/mesa-registers/xml/freedreno_copyright.xml) 随源码保留。固定修订、构建工具和其它来源见 [构建输入](BUILD-INPUTS.md)。
+板级项目采用 [BSD-2-Clause-Patent](LICENSE)。仓库保留 [固件上游声明](LICENSES/Mu-Silicium.txt)、[NativeMetal 组件 MIT 声明](LICENSES/)、[Mesa MIT 声明](drivers/PadNativeMetal/cpp/pm4-a740/third_party/mesa-registers/xml/freedreno_copyright.xml)、[IRIS GPL-2.0-only 文本](LICENSES/GPL-2.0-only.txt) 和 [LLVM 补丁相关许可证](LICENSES/LLVM.txt)。具体文件适用其源码中的许可证标记。 [完整来源与固定修订](BUILD-INPUTS.md)

@@ -60,6 +60,8 @@ python3 scripts/build_pad_storage_payload.py \
 
 ## 回退与贡献者起点
 
+从 ColorOS 更新或启动已经配置好的平板，使用 [一键启动与更新入口](INSTALL.md)。
+
 1. 保存当前可用的 Boot FAT、匹配的临时载体、构建 manifest 和独立的恢复记录。首次布局工作使用目标机自己的只读核验与上游回退流程。
 2. 在已有且核验通过的 UFS 布局上，从 rooted Android 使用 [Boot 更新入口](scripts/install_pad_ufs.py) 的 `--update-boot` 仅更新 Boot，完成整卷读回。启动用仓库的 [临时引导入口](scripts/start_pad_12g_macos.py) 和匹配载体。正常换版保留 Android 启动分区、Root 和 Data。
 3. 若候选停在 Qualcomm 900E，记录枚举状态并用物理电源键回到 Android。先保存故障 Boot 读回，再恢复上一份已验证的 Boot FAT，核对整卷以及原 Data 卷的保留情况。

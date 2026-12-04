@@ -11,8 +11,8 @@ LOCK = ROOT / "private/device-session.lock"
 EXCLUDED_SERIALS = frozenset({"!EXCLUDED_SERIAL!", "UNBOUND_EXCLUDED_CDC"})
 
 
-def load_identity():
-    identity = json.loads(CONFIG.read_text())
+def load_identity(path=CONFIG):
+    identity = json.loads(path.read_text())
     if identity.get("device_key") != "unixnupad":
         raise RuntimeError("device.json must identify unixnupad")
     return identity
