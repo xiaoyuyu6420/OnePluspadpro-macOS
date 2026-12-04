@@ -10,4 +10,12 @@
 
 仓库提供板级源码、构建脚本和补丁。构建需要开发者自行取得匹配的 Apple 系统输入和原厂固件，并按目标设备生成绑定、分区几何及恢复资料。部署入口保留对设备和分区的核验，公开模板的绑定值默认为空。详见交接文档。
 
-本项目基于 [UniXNU](https://github.com/UniXNU/UniXNU)。板级项目采用 [BSD-2-Clause-Patent](LICENSE)。IRIS 文件按各自 SPDX 声明适用 [GPL-2.0-only](LICENSES/GPL-2.0-only.txt)，Mesa 寄存器定义保留 [上游 MIT 声明](drivers/PadNativeMetal/cpp/pm4-a740/third_party/mesa-registers/xml/freedreno_copyright.xml)。其它引用以相应文件和上游项目的版权声明为准。
+## 上游项目与致谢
+
+- **系统与板级基础**。UniXNU 提供构建框架和共享驱动。UniXNU-sheng 提供已验证根卷、平台电源和音频等实现的移植基础，共用设备树来自 SM8550 平台描述。 [UniXNU](https://github.com/UniXNU/UniXNU) · [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) · [SM8550 共用描述](https://github.com/UniXNU/UniXNU-sm8550-common) · [Apple 开源 XNU](https://github.com/apple-oss-distributions/xnu)
+- **UEFI 与启动**。Project Mu 和 EDK II 提供固件基础，Mu-Silicium 提供 ARM64 平台移植，DarwinBoot 加载 XNU。板级固件的启动超时逻辑借鉴了 xigua 的 `XiguaProbeResetDxe`。 [Project Mu](https://microsoft.github.io/mu/) · [EDK II](https://github.com/tianocore/edk2) · [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) · [DarwinBoot](https://github.com/UniXNU/DarwinBoot) · [xigua 源码引用](firmware/Platforms/OnePlus/caihongPkg/Drivers/PadProbeResetDxe/PadProbeResetDxe.c)
+- **图形**。本项目在 NativeMetal 和 Adreno740 的基础上适配 Adreno 750。Metal 着色器编译使用 Mesa 的 NIR 和 Freedreno IR3，寄存器 XML、生成器和生成头文件也来自 Mesa。 [NativeMetal](https://github.com/UniXNU/NativeMetal) · [Adreno740](https://github.com/UniXNU/Adreno740) · [Mesa/Freedreno](https://docs.mesa3d.org/drivers/freedreno.html) · [Mesa 来源清单](drivers/PadNativeMetal/manifests/mesa_pin.json)
+- **存储与外设**。UFS、Novatek 触控、HID、Wi-Fi、蓝牙和 USB 分别复用或适配下列 UniXNU 组件。 [ShengUfs](https://github.com/UniXNU/ShengUfs) · [ShengNovatekTouch](https://github.com/UniXNU/ShengNovatekTouch) · [ShengHidInput](https://github.com/UniXNU/ShengHidInput) · [Ath12kWifi](https://github.com/UniXNU/Ath12kWifi) · [QcaBluetooth](https://github.com/UniXNU/QcaBluetooth) · [QcomDwc3](https://github.com/UniXNU/QcomDwc3)
+- **视频解码与面板**。IRIS33 适配引用 Linux IRIS 驱动，并保留 Qualcomm Innovation Center 与 The Linux Foundation 在 HFI 头文件中的版权声明。面板时序和 DSI 接口参考一加公开的 SM8650 显示驱动。 [Linux IRIS 修订与文件来源](BUILD-INPUTS.md#linux-iris33-输入) · [厂商 HFI 头文件](package/iris33/vendor/) · [OnePlusOSS SM8650 显示驱动](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8650/tree/0a4a245d2786bf25a9683cfc3839d6ee5b8562e4/vendor/qcom/opensource/display-drivers)
+
+板级项目采用 [BSD-2-Clause-Patent](LICENSE)。NativeMetal 源码和 IRIS 文件按各自的 SPDX 声明使用 MIT 或 [GPL-2.0-only](LICENSES/GPL-2.0-only.txt)，Mesa 原有的 [MIT 声明](drivers/PadNativeMetal/cpp/pm4-a740/third_party/mesa-registers/xml/freedreno_copyright.xml) 随源码保留。固定修订、构建工具和其它来源见 [构建输入](BUILD-INPUTS.md)。

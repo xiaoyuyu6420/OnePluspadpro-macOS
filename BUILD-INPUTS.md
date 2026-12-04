@@ -17,6 +17,12 @@
 
 Adreno 内核侧应单独固定到表中修订，因为框架锁定的子模块使用另一修订。Sheng 参考基线之上还有实际构建使用的文件覆盖和补丁。共用描述与固件集成也有工作树差异。需要把这些差异整理成可审查的补丁序列，并记录应用后输入的 SHA-256。
 
+## 其它组件与工具来源
+
+- WCN7850 Wi-Fi 使用 Ath12kWifi 的 Linux 无线栈和 wpa_supplicant。蓝牙基于 QcaBluetooth，构建时按组件的来源锁定表取用 Linux `btqca.c`。 [Ath12kWifi](https://github.com/UniXNU/Ath12kWifi) · [wpa_supplicant](https://w1.fi/wpa_supplicant/) · [QcaBluetooth](https://github.com/UniXNU/QcaBluetooth) · [锁定的 btqca.c](https://raw.githubusercontent.com/ianchb/sm8550-mainline/1fb56e66091e71160d7c7f8e13b065d5b6ab8b8c/drivers/bluetooth/btqca.c)
+- Route 3 使用 Rust/Cargo 构建原生 Metal 组件。旧的可选 GPU 构建流程使用 Mesa Turnip 和 metal2vulkan。 [Rust](https://www.rust-lang.org/) · [Mesa Turnip](https://docs.mesa3d.org/drivers/freedreno.html) · [metal2vulkan](https://github.com/steelbrain/metal2vulkan) · [UniXNU 分支](https://github.com/UniXNU/metal2vulkan)
+- Linux 主机使用 LLVM/Clang 编译 arm64e，cctools-port 链接 Mach-O，ldid 生成签名，ipsw 准备 AEA 和 dyld 输入。 [LLVM](https://github.com/llvm/llvm-project) · [cctools-port](https://github.com/tpoechtrager/cctools-port) · [ldid 固定修订](https://github.com/ProcursusTeam/ldid/commit/af86971ae72ec3ed3d0a699107c4e882324c941b) · [ipsw](https://github.com/blacktop/ipsw/releases/tag/v3.1.749)
+
 ## Linux IRIS33 输入
 
 按 Linux stable 7.3.3 修订 `d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd` 取得四份源码，逐文件核对原始字节后再交给板级 shim。保持 LF 换行和原始许可证标记。 [Linux stable 修订](https://github.com/gregkh/linux/commit/d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd)
