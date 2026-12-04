@@ -1,0 +1,93 @@
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -99,6 +99,16 @@
+ #else
+ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
+ #endif
++
++/*
++ * OPD2404: the platform sleep hook. ArmCpu (boot-arg platform-sleep=1) installs it; ml_arm_sleep then calls it instead of
++ * arm64_prepare_for_sleep, whose non-Apple version is a WFI loop with no way back. A secondary core does not return (PSCI CPU_OFF);
++ * the boot core returns once a board wake source fires and resumes through arm_init_cpu. KernelSupport.c defines the pointer.
++ */
++extern void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++
++/* Published by the board only after its wake interrupt and watchdog are armed. */
++uint32_t arm64_opd2404_platform_sleep_ready;
+ extern void arm64_force_wfi_clock_gate(void);
+ #if defined(APPLETYPHOON)
+ // <rdar://problem/15827409>
+@@ -1109,6 +1119,10 @@
+ #if CONFIG_CPU_COUNTERS
+ 		mt_sleep();
+ #endif /* CONFIG_CPU_COUNTERS */
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(TRUE);
++			arm_init_cpu(cpu_data_ptr, 0);
++		}
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		extern bool test_sleep_in_vm;
+@@ -1151,6 +1165,9 @@
+ 			*(volatile uint32_t *)(cpu_data_ptr->coresight_base[CORESIGHT_ED] + ARM_DEBUG_OFFSET_DBGPRCR) = 0;
+ 		}
+ 
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(FALSE);
++		}
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
+
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -565,6 +565,9 @@
+ 
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
++#if defined(__arm64__)
++extern "C" uint32_t arm64_opd2404_platform_sleep_ready;
++#endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -7809,6 +7812,10 @@
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
+-		if (gSleepDisabledFlag) {
++		bool platformSleepReady = false;
++#if defined(__arm64__)
++		platformSleepReady = os_atomic_load(&arm64_opd2404_platform_sleep_ready, acquire) != 0;
++#endif
++		if (gSleepDisabledFlag && !platformSleepReady) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -913,6 +913,24 @@
+ 	assert(ml_get_interrupts_enabled());
+ 	cpu_data_t *cpu_data_ptr = getCpuDatap();
+ 
++#if defined(__arm64__)
++	/* OPD2404 platform sleep: the boot core resumes with no other core running, so a self-IPI lost across the resume would never be
++	 * made up. After 100 ms clear SIGPdisabled here, as the IPI would have. */
++	extern uint32_t arm64_opd2404_platform_sleep_ready;
++	if (os_atomic_load(&arm64_opd2404_platform_sleep_ready, acquire) && cpu_data_ptr == &BootCpuData &&
++	    (os_atomic_load(&cpu_data_ptr->cpu_signal, acquire) & SIGPdisabled) == SIGPdisabled) {
++		uint64_t deadline = 0;
++		nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &deadline);
++		deadline += mach_absolute_time();
++		while ((os_atomic_load(&cpu_data_ptr->cpu_signal, acquire) & SIGPdisabled) == SIGPdisabled) {
++			if (mach_absolute_time() >= deadline) {
++				os_atomic_andnot(&cpu_data_ptr->cpu_signal, SIGPdisabled, acq_rel);
++				break;
++			}
++		}
++		return;
++	}
++#endif
+ 	hw_wait_while_equals32(__DEVOLATILE(uint32_t*, &cpu_data_ptr->cpu_signal), SIGPdisabled);
+ }
+ 

@@ -1,0 +1,109 @@
+OPD2404: use XNU Edge for the two CPU classes in the board ADT.
+
+Board policy derived from UniXNU-sheng zzyf-sheng-amp.patch and
+zzzzzzzzzzz-sheng-edge-matrix.patch (b0a6a49b8de73f1959e115b5e3a558006888bc62).
+
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -6,7 +6,11 @@
+ #define _PEXPERT_ARM_BCM2837_H
+ 
+ #define NO_MONITOR 1
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++#define __ARM_AMP__ 1
++#else
+ #define NO_ECORE 1
++#endif
+ 
+ #define BCM2837
+ #define ARM_ARCH_TIMER
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1379,6 +1379,23 @@
+ 	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
+ }
+ 
++#if CONFIG_SCHED_EDGE
++static pset_id_t
++sched_edge_board_preferred_pset(sched_bucket_t bucket)
++{
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	/* Utility and background use the boot (A520) cluster on this board. */
++	if (bucket < TH_BUCKET_SHARE_UT) {
++		for (unsigned int i = 0; i < topology->num_clusters; i++) {
++			if (topology->clusters[i].cluster_type == CLUSTER_TYPE_P) {
++				return (pset_id_t)topology->clusters[i].cluster_id;
++			}
++		}
++	}
++	return sched_boot_pset->pset_id;
++}
++#endif
++
+ /*
+  * sched_clutch_bucket_group_init()
+  *
+@@ -1401,7 +1418,11 @@
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
++#if CONFIG_SCHED_EDGE
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_edge_board_preferred_pset(bucket), relaxed);
++#else
+ 	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
++#endif
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
+@@ -1473,7 +1494,9 @@
+ static pset_id_t
+ sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
+ {
+-	return os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
++	pset_id_t id = os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
++	/* A group can be created before the first performance CPU registers. */
++	return os_atomic_load(&pset_array[id], acquire) ? id : sched_boot_pset->pset_id;
+ }
+ 
+ static pset_id_t
+@@ -6358,9 +6381,13 @@
+ 	/* E -> E */
+ 	edge_config_defaults[PSET_AMP_E][PSET_AMP_E] = free_spill;
+ 	/* P -> E */
+-	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
++	/* Compare XNU's weighted overflow when the P cluster is saturated. */
++	unsigned int opd2404_weighted_spill = 0;
++	PE_parse_boot_argn("opd2404-edge-weighted-spill", &opd2404_weighted_spill, sizeof(opd2404_weighted_spill));
++	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = opd2404_weighted_spill == 1 ? weighted_spill : no_spill;
+ 	/* E -> P */
+-	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = no_spill;
++	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = weighted_spill;
++	edge_config_defaults[PSET_AMP_E][PSET_AMP_P].sce_migration_allowed = 0;
+ #if HAS_MCORE
+ 	/* M -> M */
+ 	edge_config_defaults[PSET_AMP_M][PSET_AMP_M] = free_spill;
+@@ -6444,6 +6471,11 @@
+ 				 * values when deciding to enforce performance islands for certain buckets.
+ 				 */
+ #endif /* CONFIG_SCHED_PERF_ISLANDS */
++				/* The steal search consults the fixed-priority migration gate. */
++				if (src_pset->pset_type == PSET_AMP_E && dst_pset->pset_type == PSET_AMP_P &&
++				    bucket == PERMISSIVE_MIGRATION_BUCKET) {
++					edge_config.sce_migration_allowed = 1;
++				}
+ 				sched_edge_config_set(src_pset_id, dst_pset_id, bucket, edge_config);
+ 				if (edge_config.sce_migration_allowed) {
+ 					src_pset->max_parallel_cores[bucket] += dst_pset->cpu_set_count;
+--- a/libkern/os/atomic_private.h
++++ b/libkern/os/atomic_private.h
+@@ -148,7 +148,9 @@
+  * @discussion
+  * OS_ATOMIC_USE_LLSC implies OS_ATOMIC_HAS_LLSC.
+  */
+-#if defined(__arm64__) && defined(__ARM_ARCH_8_2__)
++/* The OPD2404 Linux toolchain exposes native LSE through the ACLE macro. */
++#if defined(__arm64__) && (defined(__ARM_ARCH_8_2__) || \
++    (defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404 && defined(__ARM_FEATURE_ATOMICS)))
+ #define OS_ATOMIC_USE_LLSC  0
+ #else
+ #define OS_ATOMIC_USE_LLSC  OS_ATOMIC_HAS_LLSC

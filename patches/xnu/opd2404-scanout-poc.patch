@@ -1,0 +1,71 @@
+Batch PoC clean and invalidate for retained OPD2404 display mappings.
+The generic XNU flush walks virtual ranges a page at a time to support
+platform cache dispatch. The board may use aligned ranges with the same
+line operation and completion barrier when that dispatch is absent.
+
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -52,7 +52,63 @@
+  */
+ #define LWOpDone 1
+ #define BWOpDone 3
+ 
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++/*
++ * The caller retains a resident Normal shareable kernel mapping and excludes
++ * producer writes. On failure the caller flushes its original range through
++ * flush_dcache64, even if this function completed some of the range.
++ */
++bool opd2404_try_flush_poc(uintptr_t address, unsigned length);
++
++bool
++opd2404_try_flush_poc(uintptr_t address, unsigned length)
++{
++#if defined(__arm64__) && !defined(__ARM_COHERENT_IO__) && !defined(APPLE_ARM64_ARCH_FAMILY)
++	if (PAGE_SIZE != 16384 || length == 0 || address < VM_MIN_KERNEL_ADDRESS ||
++	    address > VM_MAX_KERNEL_ADDRESS || length - 1 > VM_MAX_KERNEL_ADDRESS - address ||
++	    get_preemption_level() != 0 || !ml_get_interrupts_enabled()) {
++		return false;
++	}
++
++	/*
++	 * Each aligned batch covers whole native pages after the first partial
++	 * page. Let the workloop thread migrate between batches and check the
++	 * executing CPU before every batch.
++	 */
++	const unsigned batch_size = 1024 * 1024;
++	while (length != 0) {
++		unsigned count = batch_size - (unsigned)(address & (batch_size - 1));
++		if (count > length) {
++			count = length;
++		}
++
++		mp_disable_preemption();
++		uint64_t ctr;
++		__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++		/* DminLine is the minimum data cache line size in log2(words). */
++		const bool supported = getCpuDatap()->cpu_cache_dispatch == NULL &&
++		    ((ctr >> 16) & 0xf) == MMU_CLINE - 2;
++		if (supported) {
++			FlushPoC_DcacheRegion(address, count);
++		}
++		mp_enable_preemption();
++		if (!supported) {
++			return false;
++		}
++
++		address += count;
++		length -= count;
++	}
++	return true;
++#else
++	(void)address;
++	(void)length;
++	return false;
++#endif
++}
++#endif
++
+ #ifndef __ARM_COHERENT_IO__
+ 
+ TUNABLE(bool, up_style_idle_exit, "up_style_idle_exit", false);

@@ -1,0 +1,103 @@
+Record bounded WindowServer and clocksyncd thread waits for OPD2404.
+
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -202,6 +202,98 @@
+ #endif
+ 
+ #include <string.h>
++
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++#include <arm/thread.h>
++#include <kern/simple_lock.h>
++#include <machine/machine_routines.h>
++#include <ptrauth.h>
++
++/* Capture registers under the same locks used by the project Boot UI sampler.
++ * Frame reads use a referenced map outside those locks. A moving stack can
++ * truncate the report, so only use these samples to identify stable waits. */
++extern void opd2404_note_display_primary_sample(const char *, const char *);
++void opd2404_sample_display_wait(task_t, const char *, int, bool);
++void
++opd2404_sample_display_wait(task_t task, const char *name, int pid, bool primary)
++{
++	struct {
++		uint64_t tid, pc, lr, fp;
++		unsigned state, hint;
++	} samples[8];
++	unsigned count = 0;
++	if (!task || !task_lock_try(task)) {
++		printf("OPD2404 wait %s p%d task busy\n", name, pid);
++		return;
++	}
++	vm_map_t map = task->map;
++	if (!map || !task->active) {
++		task_unlock(task);
++		return;
++	}
++	vm_map_reference(map);
++	const unsigned slide = task->task_shared_region_slide;
++	const unsigned threads = task->thread_count;
++	thread_t th;
++	queue_iterate(&task->threads, th, thread_t, task_threads) {
++		const bool interrupts = ml_set_interrupts_enabled(false);
++		if (simple_lock_try(&th->sched_lock, &thread_lck_grp)) {
++			const arm_saved_state_t *state = th->machine.upcb;
++			if (state && is_saved_state64(state)) {
++				samples[count].tid = th->thread_id;
++				samples[count].pc = get_saved_state_pc(state);
++				samples[count].lr = get_saved_state_lr(state);
++				samples[count].fp = get_saved_state_fp(state);
++				samples[count].state = th->state;
++				samples[count].hint = th->block_hint;
++				++count;
++			}
++			thread_unlock(th);
++		}
++		ml_set_interrupts_enabled(interrupts);
++		if (primary || count == sizeof(samples) / sizeof(samples[0])) {
++			break;
++		}
++	}
++	task_unlock(task);
++	const uint64_t limit = vm_map_max(map);
++	printf("OPD2404 wait %s p%d cache_slide=%#x sampled=%u/%u\n", name, pid, slide, count, threads);
++	for (unsigned i = 0; i < count; ++i) {
++		const uintptr_t pc = (uintptr_t)ptrauth_strip((void *)samples[i].pc, ptrauth_key_return_address);
++		const uintptr_t lr = (uintptr_t)ptrauth_strip((void *)samples[i].lr, ptrauth_key_return_address);
++		char line[448];
++		int used = snprintf(line, sizeof(line),
++		    "OPD2404 wait %s p%d tid=%#llx state=%#x hint=%u pc=%#lx lr=%#lx cache_slide=%#x frames=",
++		    name, pid, samples[i].tid, samples[i].state, samples[i].hint, pc, lr, slide);
++		if (used < 0 || (size_t)used >= sizeof(line)) {
++			continue;
++		}
++		uint64_t fp = samples[i].fp;
++		for (unsigned n = 0; n < 12; ++n) {
++			uint64_t frame[2];
++			if (fp < PAGE_SIZE || (fp & 15) || fp > limit - sizeof(frame) ||
++			    vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++				break;
++			}
++			const uintptr_t ra = (uintptr_t)ptrauth_strip((void *)frame[1], ptrauth_key_return_address);
++			if (ra < PAGE_SIZE || ra >= limit) {
++				break;
++			}
++			const int written = snprintf(line + used, sizeof(line) - (size_t)used, " %#lx", ra);
++			if (written < 0 || (size_t)written >= sizeof(line) - (size_t)used || frame[0] <= fp) {
++				break;
++			}
++			used += written;
++			fp = frame[0];
++		}
++		if (primary) {
++			opd2404_note_display_primary_sample(name, line);
++		}
++		printf("%s\n", line);
++	}
++	vm_map_deallocate(map);
++}
++#endif
+ 
+ static KALLOC_TYPE_DEFINE(task_tokens_zone, struct task_token_data, KT_DEFAULT);
+ 

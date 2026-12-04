@@ -1,0 +1,94 @@
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -176,7 +176,7 @@
+     uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
+     Job *find(uint32_t fence);
+     Job *free();
+-    IOReturn release(Job &);
++    IOReturn release(Job &, bool acquire_imports = true);
+     IOReturn poison();
+     int32_t next_owner_=0;
+     /* The clock of the last submission, for the time a job is seen retired (release has no clock of its own). */
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -507,7 +507,7 @@
+     preempt_on_=true;
+     return kIOReturnSuccess;
+ }
+-IOReturn NativeAdrenoSubmit::release(Job &job)
++IOReturn NativeAdrenoSubmit::release(Job &job, bool acquire_imports)
+ {
+     IOReturn status=kIOReturnSuccess;
+     NativeAdrenoVm *vm=job.vm?job.vm:vm_;
+@@ -519,7 +519,7 @@
+         if(retired)status=retired;else ++stats_.references_retired;
+     }
+     if(status)return poison();
+-    if(vm->acquireImported())return poison();
++    if(acquire_imports && vm->acquireImported())return poison();
+     {
+         uint64_t start=0,end=0;
+         NativeAdrenoRing *r=ringOfFence(job.fence);
+@@ -1042,19 +1042,52 @@
+     }
+     return kIOReturnSuccess;
+ }
++extern "C" { uint64_t opd2404_gpu_retire_groups[2]; }
+ IOReturn NativeAdrenoSubmit::retireCompleted()
+ {
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+-    for(auto &job:jobs_) {
+-        if(!job.active)continue;
+-        NativeAdrenoRing *const r=ringOfFence(job.fence);
+-    const NativeAdrenoRingFence state=r?r->observeFence(job.fence,nullptr,0,nullptr):NativeAdrenoRingFenceArgument;
+-        if(state==NativeAdrenoRingFencePoisoned)return poison();
+-        if(state!=NativeAdrenoRingFenceComplete)continue;
+-        const IOReturn status=release(job);
+-        if(status)return status;
+-        ++stats_.completed;
+-    }
++    // All callers hold the service lock. Observe completion before acquiring any
++    // writable import, and keep the jobs' mapping references until acquisition.
++    Job *ready[8];
++    size_t count = 0;
++    NativeAdrenoVm *owner = nullptr;
++    auto finish = [&]() -> IOReturn {
++        if (!count) return kIOReturnSuccess;
++        const bool acquire = owner == vm_ || !owner->poisoned();
++        if (acquire && owner->acquireImported())
++            return poison();
++        for (size_t i = 0; i < count; ++i) {
++            const IOReturn status = release(*ready[i], false);
++            if (status) return status;
++            ++stats_.completed;
++        }
++        if (acquire) {
++            __atomic_fetch_add(&opd2404_gpu_retire_groups[0], count, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&opd2404_gpu_retire_groups[1], 1, __ATOMIC_RELAXED);
++        }
++        count = 0;
++        return kIOReturnSuccess;
++    };
++    for (auto &job : jobs_) {
++        if (!job.active) continue;
++        NativeAdrenoRing *r = ringOfFence(job.fence);
++        const auto state = r ? r->observeFence(job.fence, nullptr, 0, nullptr)
++                             : NativeAdrenoRingFenceArgument;
++        if (state == NativeAdrenoRingFencePoisoned) {
++            (void)finish();
++            return poison();
++        }
++        if (state != NativeAdrenoRingFenceComplete) continue;
++        NativeAdrenoVm *vm = job.vm ? job.vm : vm_;
++        if (count && (vm != owner || count == sizeof(ready) / sizeof(ready[0]))) {
++            const IOReturn status = finish();
++            if (status) return status;
++        }
++        owner = vm;
++        ready[count++] = &job;
++    }
++    const IOReturn status = finish();
++    if (status) return status;
+     /* A ring that went idle leaves the CP to the other ring's queued work (driveSwitch decides by priority). */
+     driveSwitch(nullptr);
+     return kIOReturnSuccess;

@@ -1,0 +1,1075 @@
+// SPDX-License-Identifier: MIT
+#include "pm4_a740/ib_writer.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace nm::pm4 {
+
+IbWriter::IbWriter(IbLimits limits) : limits_(limits) {
+    if (limits_.max_segments == 0 || limits_.max_segments > NM_MAX_IB_SEGMENTS_PER_SUBMIT) {
+        limits_.max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
+    }
+    batch_.words.reserve(4096);
+    batch_.bo_refs.reserve(64);
+    batch_.relocs.reserve(128);
+}
+
+uint32_t IbWriter::current_segment_dwords() const {
+    if (!segment_open_ || batch_.segments.empty()) {
+        return 0;
+    }
+    return batch_.segments.back().word_count;
+}
+
+uint32_t IbWriter::current_segment_bo_refs() const {
+    if (!segment_open_ || batch_.segments.empty()) {
+        return 0;
+    }
+    return batch_.segments.back().bo_ref_count;
+}
+
+uint32_t IbWriter::current_segment_relocs() const {
+    if (!segment_open_ || batch_.segments.empty()) {
+        return 0;
+    }
+    return batch_.segments.back().reloc_count;
+}
+
+NmEmitStatus IbWriter::push_word(uint32_t word) {
+    if (!segment_open_ || batch_.segments.empty()) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    auto &seg = batch_.segments.back();
+    if (seg.word_count >= limits_.max_dwords_per_ib) {
+        return NM_EMIT_ERR_OUT_OF_CAPACITY;
+    }
+    batch_.words.push_back(word);
+    seg.word_count += 1;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::open_segment(bool is_continuation) {
+    if (batch_.segments.size() >= limits_.max_segments) {
+        return NM_EMIT_ERR_SEGMENT_LIMIT_EXCEEDED;
+    }
+    NmIbSegmentDesc seg{};
+    seg.ib_index = static_cast<uint32_t>(batch_.segments.size());
+    seg.word_offset = static_cast<uint32_t>(batch_.words.size());
+    seg.word_count = 0;
+    seg.bo_ref_start = static_cast<uint32_t>(batch_.bo_refs.size());
+    seg.bo_ref_count = 0;
+    seg.reloc_start = static_cast<uint32_t>(batch_.relocs.size());
+    seg.reloc_count = 0;
+    seg.flags = 0;
+    batch_.segments.push_back(seg);
+    segment_open_ = true;
+    hw_3d_init_emitted_ = false;
+
+    // Adreno 740 Gen7 BR/BV dual-pipe contract (Mesa tu_cmd_buffer.cc:2466-2536, golden
+    // 01_desktop_idle__pid169__sub1.txt:6-7,261-262): enter IB1 in CP_SET_THREAD_BOTH, run
+    // shared CCU/LRZ/UCHE invalidations + static non-context/context register init on BOTH
+    // threads (so compute-first, blit-first, and continuation IB1s never inherit stale
+    // TPL1_DBG_ECO_CNTL*/RB_CCU_CNTL), then switch to CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE.
+    if (limits_.emit_ib1_preamble) {
+        const uint32_t mode0 = 0u;
+        NmEmitStatus st = emit_pkt7(CP_SET_MODE, &mode0, 1);
+        if (st != NM_EMIT_OK) {
+            return st;
+        }
+        const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
+        st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
+        if (st != NM_EMIT_OK) {
+            return st;
+        }
+        st = ensure_a740_3d_static_init();
+        if (st != NM_EMIT_OK) {
+            return st;
+        }
+    }
+
+    if (is_continuation) {
+        batch_.segments.back().flags |= NM_IB_SEG_HAS_PRE_BARRIER;
+        // Explicit barrier on segment entry before resuming state.
+        NmEmitStatus st = emit_a740_barrier(false, true, false);
+        if (st != NM_EMIT_OK) {
+            return st;
+        }
+        if (compute_state_.valid) {
+            batch_.segments.back().flags |= NM_IB_SEG_REQUIRES_STATE_RESTORE;
+            st = add_bo_ref(compute_state_.shader_token);
+            if (st != NM_EMIT_OK) {
+                return st;
+            }
+            st = emit_compute_pipeline_state(compute_state_);
+            if (st != NM_EMIT_OK) {
+                return st;
+            }
+            bool restored_any_bl = false;
+            for (uint32_t s = 0; s < 8u; ++s) {
+                if (compute_state_.bindless_va[s] != 0ULL) {
+                    if (compute_state_.bindless_tokens[s].id != 0ULL) {
+                        st = add_bo_ref(compute_state_.bindless_tokens[s]);
+                        if (st != NM_EMIT_OK) return st;
+                    }
+                    const auto bl_desc = __SP_CS_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+                        s, {
+                               .desc_size = BINDLESS_DESCRIPTOR_64B,
+                               .qword = compute_state_.bindless_va[s],
+                           });
+                    st = emit_reg64(bl_desc, 0);
+                    if (st != NM_EMIT_OK) return st;
+                    restored_any_bl = true;
+                }
+            }
+            if (restored_any_bl) {
+                st = emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu));
+                if (st != NM_EMIT_OK) return st;
+            }
+        }
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier) {
+    if (!segment_open_ || batch_.segments.empty()) {
+        return NM_EMIT_OK;
+    }
+    if (emit_post_barrier && batch_.segments.back().word_count > 0) {
+        batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
+        // Flush memory writes and wait for idle at clean segment boundary.
+        NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
+    segment_open_ = false;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::begin_pass(uint32_t pass_id, bool unsplittable) {
+    if (pass_id == 0 || active_pass_id_ != 0) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    active_pass_id_ = pass_id;
+    pass_unsplittable_ = unsplittable;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::end_pass(uint32_t pass_id) {
+    if (pass_id == 0 || active_pass_id_ != pass_id) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    active_pass_id_ = 0;
+    pass_unsplittable_ = false;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo_refs,
+                                     uint32_t new_relocs, uint32_t segment_kind_flag) {
+    const uint32_t effective_dw_limit =
+        (limits_.max_dwords_per_ib > kPostBarrierReserveDwords)
+            ? (limits_.max_dwords_per_ib - kPostBarrierReserveDwords)
+            : 0;
+
+    // A single command that cannot even fit into a brand-new segment fails explicitly.
+    const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? kIb1PreambleDwords : 0u;
+    const uint32_t fresh_overhead = compute_state_.valid ? kStateRestoreReserveDwords : (preamble_ovh + 6u);
+    if (static_cast<uint64_t>(worst_case_dwords) + preamble_ovh > effective_dw_limit ||
+        new_bo_refs > limits_.max_bo_refs_per_ib ||
+        new_relocs > limits_.max_relocs_per_ib) {
+        return in_pass() ? NM_EMIT_ERR_UNSPLITTABLE_PASS : NM_EMIT_ERR_OUT_OF_CAPACITY;
+    }
+
+    if (!segment_open_) {
+        NmEmitStatus st = open_segment(false);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    const uint64_t next_dw = static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords;
+    const uint64_t next_bo = static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs;
+    const uint64_t next_rel = static_cast<uint64_t>(current_segment_relocs()) + new_relocs;
+
+    const bool exceeds = (next_dw > effective_dw_limit) ||
+                         (next_bo > limits_.max_bo_refs_per_ib) ||
+                         (next_rel > limits_.max_relocs_per_ib);
+
+    if (exceeds) {
+        // Contract 3 iron law: NEVER split blindly inside a render pass!
+        if (in_pass()) {
+            return NM_EMIT_ERR_UNSPLITTABLE_PASS;
+        }
+        if (static_cast<uint64_t>(worst_case_dwords) + fresh_overhead > effective_dw_limit) {
+            return NM_EMIT_ERR_OUT_OF_CAPACITY;
+        }
+        NmEmitStatus st = close_current_segment(true);
+        if (st != NM_EMIT_OK) return st;
+        st = open_segment(true);
+        if (st != NM_EMIT_OK) return st;
+        // Re-check after state restore overhead on the fresh segment.
+        if (static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords > effective_dw_limit ||
+            static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs > limits_.max_bo_refs_per_ib ||
+            static_cast<uint64_t>(current_segment_relocs()) + new_relocs > limits_.max_relocs_per_ib) {
+            return NM_EMIT_ERR_OUT_OF_CAPACITY;
+        }
+    }
+
+    batch_.segments.back().flags |= segment_kind_flag;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::prepare_segment_for_pass(uint32_t est_dwords, uint32_t new_bo_refs,
+                                                uint32_t pass_relocs, uint32_t segment_kind_flag) {
+    if (in_pass() || !segment_open_ || batch_.segments.empty()) {
+        return NM_EMIT_OK;
+    }
+    const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? kIb1PreambleDwords : 0u;
+    const bool has_prior_work =
+        (current_segment_dwords() > preamble_ovh) ||
+        (current_segment_bo_refs() > 0u) ||
+        (current_segment_relocs() > 0u);
+    if (!has_prior_work) {
+        return NM_EMIT_OK;
+    }
+    const uint32_t effective_dw_limit =
+        (limits_.max_dwords_per_ib > kPostBarrierReserveDwords)
+            ? (limits_.max_dwords_per_ib - kPostBarrierReserveDwords)
+            : 0u;
+    const bool exceeds_cur =
+        (static_cast<uint64_t>(current_segment_dwords()) + est_dwords > effective_dw_limit) ||
+        (static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs > limits_.max_bo_refs_per_ib) ||
+        (static_cast<uint64_t>(current_segment_relocs()) + pass_relocs > limits_.max_relocs_per_ib);
+    if (!exceeds_cur || batch_.segments.size() >= limits_.max_segments) {
+        return NM_EMIT_OK;
+    }
+    NmEmitStatus st = close_current_segment(true);
+    if (st != NM_EMIT_OK) return st;
+    st = open_segment(true);
+    if (st != NM_EMIT_OK) return st;
+    batch_.segments.back().flags |= segment_kind_flag;
+    return NM_EMIT_OK;
+}
+
+bool IbWriter::has_bo_ref(const NmResourceToken &token) const {
+    if (!segment_open_ || batch_.segments.empty() || token.id == 0) {
+        return false;
+    }
+    const auto &seg = batch_.segments.back();
+    const uint32_t begin = seg.bo_ref_start;
+    const uint32_t end = seg.bo_ref_start + seg.bo_ref_count;
+    for (uint32_t i = begin; i < end; ++i) {
+        if (batch_.bo_refs[i].id == token.id && batch_.bo_refs[i].generation == token.generation) {
+            return true;
+        }
+    }
+    return false;
+}
+
+NmEmitStatus IbWriter::add_bo_ref(const NmResourceToken &token) {
+    if (!segment_open_ || batch_.segments.empty() || token.id == 0) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    auto &seg = batch_.segments.back();
+    const uint32_t begin = seg.bo_ref_start;
+    const uint32_t end = seg.bo_ref_start + seg.bo_ref_count;
+    for (uint32_t i = begin; i < end; ++i) {
+        if (batch_.bo_refs[i].id == token.id && batch_.bo_refs[i].generation == token.generation) {
+            return NM_EMIT_OK;
+        }
+    }
+    if (seg.bo_ref_count >= limits_.max_bo_refs_per_ib) {
+        return in_pass() ? NM_EMIT_ERR_UNSPLITTABLE_PASS : NM_EMIT_ERR_OUT_OF_CAPACITY;
+    }
+    batch_.bo_refs.push_back(token);
+    seg.bo_ref_count += 1;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::add_reloc(const NmRelocEntry &reloc) {
+    if (!segment_open_ || batch_.segments.empty()) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    auto &seg = batch_.segments.back();
+    if (seg.reloc_count >= limits_.max_relocs_per_ib) {
+        return in_pass() ? NM_EMIT_ERR_UNSPLITTABLE_PASS : NM_EMIT_ERR_OUT_OF_CAPACITY;
+    }
+    batch_.relocs.push_back(reloc);
+    seg.reloc_count += 1;
+    return NM_EMIT_OK;
+}
+
+void IbWriter::add_fence(const NmFenceDependency &fence) {
+    batch_.fences.push_back(fence);
+}
+
+void IbWriter::set_compute_state(const PersistentComputeState &state) {
+    uint64_t saved_va[8]{};
+    NmResourceToken saved_tok[8]{};
+    std::memcpy(saved_va, compute_state_.bindless_va, sizeof(saved_va));
+    std::memcpy(saved_tok, compute_state_.bindless_tokens, sizeof(saved_tok));
+    compute_state_ = state;
+    for (uint32_t s = 0; s < 8u; ++s) {
+        if (compute_state_.bindless_va[s] == 0ULL && saved_va[s] != 0ULL) {
+            compute_state_.bindless_va[s] = saved_va[s];
+            compute_state_.bindless_tokens[s] = saved_tok[s];
+        }
+    }
+}
+
+void IbWriter::set_compute_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token) {
+    if (slot < 8u) {
+        compute_state_.bindless_va[slot] = va;
+        compute_state_.bindless_tokens[slot] = token;
+    }
+}
+
+NmEmitStatus IbWriter::emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
+    // pm4_pkt4_hdr takes uint16_t reg offset; reject reg > 0xFFFFu instead of silently truncating.
+    if (reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t hdr = pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count));
+    NmEmitStatus st = push_word(hdr);
+    if (st != NM_EMIT_OK) return st;
+    for (uint32_t i = 0; i < count; ++i) {
+        st = push_word(values[i]);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_reg32(struct fd_reg_pair reg) {
+    const uint32_t val = static_cast<uint32_t>(reg.value & 0xFFFFFFFFu);
+    return emit_pkt4(reg.reg, &val, 1);
+}
+
+NmEmitStatus IbWriter::emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
+    const uint64_t combined = value | reg_lo.value;
+    const uint32_t words[2] = {
+        static_cast<uint32_t>(combined & 0xFFFFFFFFu),
+        static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu),
+    };
+    return emit_pkt4(reg_lo.reg, words, 2);
+}
+
+NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
+                                 const uint32_t *payload, uint32_t count) {
+    if (count > 0x3FFFu || (count > 0 && !payload)) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count));
+    NmEmitStatus st = push_word(hdr);
+    if (st != NM_EMIT_OK) return st;
+    for (uint32_t i = 0; i < count; ++i) {
+        st = push_word(payload[i]);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count) {
+    if (!reg_vals || count == 0 || count * 2 > 0x3FFFu) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (!segment_open_ || batch_.segments.empty()) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t total_dwords = 1u + static_cast<uint32_t>(count * 2u);
+    auto &seg = batch_.segments.back();
+    if (seg.word_count > limits_.max_dwords_per_ib ||
+        limits_.max_dwords_per_ib - seg.word_count < total_dwords) {
+        return NM_EMIT_ERR_OUT_OF_CAPACITY;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t reg = reg_vals[i].first;
+        // A6xx/A7xx CP_CONTEXT_REG_BUNCH strictly forbids non-context & A2D registers:
+        // hardware context register banks are exclusively 0x8000..0xBFFF with bit 10 (0x0400) == 0.
+        if (reg < 0x8000u || reg >= 0xC000u || (reg & 0x0400u) != 0u) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+    }
+    const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
+                                      static_cast<uint16_t>(count * 2u));
+    const size_t base = batch_.words.size();
+    batch_.words.resize(base + total_dwords);
+    uint32_t *dst = batch_.words.data() + base;
+    *dst++ = hdr;
+    for (size_t i = 0; i < count; ++i) {
+        *dst++ = reg_vals[i].first;
+        *dst++ = reg_vals[i].second;
+    }
+    seg.word_count += total_dwords;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals) {
+    return emit_context_reg_bunch(reg_vals.data(), reg_vals.size());
+}
+
+NmEmitStatus IbWriter::emit_raw_words(const uint32_t *words, uint32_t count) {
+    if (count == 0) {
+        return NM_EMIT_OK;
+    }
+    if (!words) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        NmEmitStatus st = push_word(words[i]);
+        if (st != NM_EMIT_OK) {
+            return st;
+        }
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
+    if (clean_ccu) {
+        const auto ev_color = CP_EVENT_WRITE7_0(
+            .event = CCU_CLEAN_COLOR,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t w0 = static_cast<uint32_t>(ev_color.value);
+        NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+        if (st != NM_EMIT_OK) return st;
+
+        // Also flush depth CCU so UBWC/Sysmem Depth32F writes land before TPL1/A2D reads (#225).
+        const auto ev_depth = CP_EVENT_WRITE7_0(
+            .event = CCU_CLEAN_DEPTH,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t wd = static_cast<uint32_t>(ev_depth.value);
+        st = emit_pkt7(CP_EVENT_WRITE7, &wd, 1);
+        if (st != NM_EMIT_OK) return st;
+
+        // On A7XX, clean blit/resolve cache (Mesa tu_cmd_buffer.cc:394-398 FD_CCU_CLEAN_BLIT_CACHE)
+        // so A2D clear/copy/resolve writes are visible via UCHE/TPL1.
+        const auto ev_blit = CP_EVENT_WRITE7_0(
+            .event = CCU_RESOLVE_CLEAN,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t wb = static_cast<uint32_t>(ev_blit.value);
+        st = emit_pkt7(CP_EVENT_WRITE7, &wb, 1);
+        if (st != NM_EMIT_OK) return st;
+
+        // Mesa tu_cmd_buffer.cc:374-383: wait for CCU clean before invalidating CCU so dirty
+        // lines are never discarded mid-drain, preventing stale CCU lines on subsequent draws.
+        if (invalidate_reads) {
+            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+
+            const auto ev_inv_color = CP_EVENT_WRITE7_0(
+                .event = CCU_INVALIDATE_COLOR,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t wic = static_cast<uint32_t>(ev_inv_color.value);
+            st = emit_pkt7(CP_EVENT_WRITE7, &wic, 1);
+            if (st != NM_EMIT_OK) return st;
+
+            const auto ev_inv_depth = CP_EVENT_WRITE7_0(
+                .event = CCU_INVALIDATE_DEPTH,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t wid = static_cast<uint32_t>(ev_inv_depth.value);
+            st = emit_pkt7(CP_EVENT_WRITE7, &wid, 1);
+            if (st != NM_EMIT_OK) return st;
+        }
+    }
+    if (flush_writes) {
+        if (!clean_ccu) {
+            const auto ev_blit = CP_EVENT_WRITE7_0(
+                .event = CCU_RESOLVE_CLEAN,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t wb = static_cast<uint32_t>(ev_blit.value);
+            NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &wb, 1);
+            if (st != NM_EMIT_OK) return st;
+        }
+        if (is_a750()) {
+            // Adreno 750 ubwc_coherency_quirk (Mesa tu_cmd_buffer.cc:10298):
+            // CACHE_FLUSH7 alone does not flush+invalidate UBWC reliably; emit CACHE_CLEAN +
+            // WFI + CACHE_INVALIDATE7 explicitly.
+            const auto ev_clean = CP_EVENT_WRITE7_0(
+                .event = CACHE_CLEAN,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t wc = static_cast<uint32_t>(ev_clean.value);
+            NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &wc, 1);
+            if (st != NM_EMIT_OK) return st;
+
+            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+
+            const auto ev_inv7 = CP_EVENT_WRITE7_0(
+                .event = CACHE_INVALIDATE7,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t wi = static_cast<uint32_t>(ev_inv7.value);
+            st = emit_pkt7(CP_EVENT_WRITE7, &wi, 1);
+            if (st != NM_EMIT_OK) return st;
+        } else {
+            const auto ev_flush = CP_EVENT_WRITE7_0(
+                .event = CACHE_FLUSH7,
+                .write_src = EV_WRITE_USER_32B,
+                .write_dst = EV_DST_RAM,
+            );
+            const uint32_t w0 = static_cast<uint32_t>(ev_flush.value);
+            NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+            if (st != NM_EMIT_OK) return st;
+        }
+    }
+    if (invalidate_reads && !(is_a750() && flush_writes)) {
+        const auto ev_inv = CP_EVENT_WRITE7_0(
+            .event = CACHE_INVALIDATE7,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t w0 = static_cast<uint32_t>(ev_inv.value);
+        NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+        if (st != NM_EMIT_OK) return st;
+    }
+    NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+}
+
+NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
+    // SYSMEM RB-color -> TPL1 framebuffer-fetch barrier (Mesa tu_cmd_buffer.cc:374-398, 10283-10310):
+    // 1. Clean color CCU + A7XX blit/resolve cache, wait idle, then invalidate color CCU so partial
+    //    or masked writes never merge stale CCU lines with DDR.
+    // 2. On Adreno 750 (`ubwc_coherency_quirk`), emit CACHE_CLEAN + WFI before CACHE_INVALIDATE7 so
+    //    UBWC fast-clear/flag lines written after clears/draws are never misread as fast-clear color.
+    const auto ev_color = CP_EVENT_WRITE7_0(
+        .event = CCU_CLEAN_COLOR,
+        .write_src = EV_WRITE_USER_32B,
+        .write_dst = EV_DST_RAM,
+    );
+    const uint32_t wc = static_cast<uint32_t>(ev_color.value);
+    NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &wc, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto ev_blit = CP_EVENT_WRITE7_0(
+        .event = CCU_RESOLVE_CLEAN,
+        .write_src = EV_WRITE_USER_32B,
+        .write_dst = EV_DST_RAM,
+    );
+    const uint32_t wb = static_cast<uint32_t>(ev_blit.value);
+    st = emit_pkt7(CP_EVENT_WRITE7, &wb, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto ev_inv_color = CP_EVENT_WRITE7_0(
+        .event = CCU_INVALIDATE_COLOR,
+        .write_src = EV_WRITE_USER_32B,
+        .write_dst = EV_DST_RAM,
+    );
+    const uint32_t wic = static_cast<uint32_t>(ev_inv_color.value);
+    st = emit_pkt7(CP_EVENT_WRITE7, &wic, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    if (is_a750()) {
+        const auto ev_clean = CP_EVENT_WRITE7_0(
+            .event = CACHE_CLEAN,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t wcl = static_cast<uint32_t>(ev_clean.value);
+        st = emit_pkt7(CP_EVENT_WRITE7, &wcl, 1);
+        if (st != NM_EMIT_OK) return st;
+
+        st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    const auto ev_inv = CP_EVENT_WRITE7_0(
+        .event = CACHE_INVALIDATE7,
+        .write_src = EV_WRITE_USER_32B,
+        .write_dst = EV_DST_RAM,
+    );
+    const uint32_t wi = static_cast<uint32_t>(ev_inv.value);
+    st = emit_pkt7(CP_EVENT_WRITE7, &wi, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+}
+
+NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+    if (hw_3d_init_emitted_ || !limits_.emit_ib1_preamble) {
+        return NM_EMIT_OK;
+    }
+    if (!segment_open_ || batch_.segments.empty()) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    auto emit_ev7 = [&](enum vgt_event_type ev) -> NmEmitStatus {
+        const auto w0 = CP_EVENT_WRITE7_0(
+            .event = ev,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t word = static_cast<uint32_t>(w0.value);
+        return emit_pkt7(CP_EVENT_WRITE7, &word, 1);
+    };
+
+    // 1. Invalidate CCU/LRZ/UCHE + reset SP stage/bindless caches + WFI
+    //    (Mesa fd6_emit.cc:1116-1140, tu_cmd_buffer.cc:2468-2489, golden sub9.txt:9-31).
+    NmEmitStatus st = emit_ev7(CCU_INVALIDATE_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_ev7(CCU_INVALIDATE_DEPTH);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_ev7(LRZ_CACHE_INVALIDATE);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_ev7(CACHE_INVALIDATE7);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    st = emit_reg32(SP_UPDATE_CNTL(
+        A7XX,
+        .vs_state = true,
+        .hs_state = true,
+        .ds_state = true,
+        .gs_state = true,
+        .fs_state = true,
+        .cs_state = true,
+        .cs_uav = true,
+        .gfx_uav = true,
+        .cs_shared_const = true,
+        .gfx_shared_const = true,
+        .cs_bindless = 0xFFu,
+        .gfx_bindless = 0xFFu,
+    ));
+    if (st != NM_EMIT_OK) return st;
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+
+    // 2. Adreno 740 (0x43050a01) / Adreno 750 (0x43051401) static non-context & magic registers
+    //    via PKT4 IMMEDIATELY after WFI (Mesa freedreno_devices.py FD740 / FD750 raw_magic_regs).
+    const bool a750 = is_a750();
+    const struct fd_reg_pair static_pkt4[] = {
+        RB_CCU_CNTL(
+            A7XX,
+            .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
+            .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
+        ),
+        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? 0x00000000u : 0x00040004u),
+        A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = 0x11100000u),
+        // Preserve PadA750Cp.inc's 0x000c0700 (TP_UBWC_FLAG_HINT | bit 19) on Adreno 750 so TPL1
+        // and BLIT_OP_SCALE match RB_CMP_DBG_ECO_CNTL bit 19 when decoding UBWC 4.0 flag buffers.
+        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : 0x00000724u),
+        A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = a750 ? 0x10000400u : 0x10001400u),
+        SP_CHICKEN_BITS_1(A7XX, .dword = a750 ? 0x00400000u : 0x00400400u),
+        SP_CHICKEN_BITS_2(A7XX, .dword = a750 ? 0x00431800u : 0x00430800u),
+        SP_CHICKEN_BITS_3(A7XX, .dword = a750 ? 0x00800000u : 0u),
+        SP_HLSQ_DBG_ECO_CNTL(A7XX, .dword = 0u),
+        A6XX_SP_DBG_ECO_CNTL(.dword = 0x10000000u),
+        PC_MODE_CNTL(A7XX, .dword = a750 ? 0x00003f1fu : 0x00001f1fu),
+        PC_DBG_ECO_CNTL(A7XX, .dword = 0x00100000u),
+        PC_UNKNOWN_9E24(A7XX, .dword = a750 ? 0x01585600u : 0x21585600u),
+        VFD_DBG_ECO_CNTL(A7XX, .dword = 0x00008000u),
+        SP_ISDB_CNTL(A7XX, .dword = 0u),
+        SP_UNKNOWN_AE6A(A7XX, .dword = 0u),
+        SP_HLSQ_TIMEOUT_THRESHOLD_DP(A7XX, .dword = 0x00000080u),
+        SP_HLSQ_DBG_ECO_CNTL_1(A7XX, .dword = 0u),
+        A6XX_SP_NC_MODE_CNTL_2(.dword = 0u),
+        A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
+        GRAS_DBG_ECO_CNTL(A7XX, .dword = 0x00004800u),
+        A6XX_RB_DBG_ECO_CNTL(.dword = a750 ? 0x00000001u : 0u),
+        A6XX_RB_RBP_CNTL(.dword = 0u),
+        RB_CCU_DBG_ECO_CNTL(A7XX, .dword = a750 ? 0x02082000u : 0x02080000u),
+        RB_UNKNOWN_8E09(A7XX, .dword = 0x7u),
+        RB_UNKNOWN_8E79(A7XX, .dword = 0u),
+        VPC_DBG_ECO_CNTL(A7XX, .dword = 0x02000000u),
+        VPC_LB_MODE_CNTL(A7XX, .dword = 0u),
+        PC_CONTEXT_SWITCH_GFX_PREEMPTION_MODE(A7XX, .dword = 0u),
+        GRAS_SC_SCREEN_SCISSOR_CNTL(A7XX, .dword = 0u),
+        GRAS_ROTATION_CNTL(A7XX, .dword = 0u),
+        GRAS_BIN_FOVEAT(A7XX, .dword = 0u),
+        RB_BIN_FOVEAT(A7XX, .dword = 0u),
+        RB_A2D_DEST_BUFFER_ARRAY_PITCH(A7XX, .dword = 0u),
+    };
+    for (const auto &r : static_pkt4) {
+        st = emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    const uint32_t uche_0e10_to_0e12[3] = {
+        0u,
+        a750 ? 0x00000080u : 0u,
+        a750 ? 0x40000000u : 0u,
+    };
+    st = emit_pkt4(REG_A7XX_UCHE_UNKNOWN_0E10, uche_0e10_to_0e12, 3);
+    if (st != NM_EMIT_OK) return st;
+
+    if (a750) {
+        st = emit_reg32(VPC_FLATSHADE_MODE_CNTL(A7XX, .dword = 1u));
+        if (st != NM_EMIT_OK) return st;
+        st = emit_reg32(SP_PS_OUTPUT_CONST_CNTL(A7XX, .dword = 0u));
+        if (st != NM_EMIT_OK) return st;
+        st = emit_reg32(SP_PS_OUTPUT_CONST_MASK(A7XX, .dword = 0u));
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    const uint32_t sp_0ce2_zero6[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+    st = emit_pkt4(REG_A7XX_SP_UNKNOWN_0CE2, sp_0ce2_zero6, 6);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t bicubic_weights[5] = {
+        static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0x00000000u).value),
+        static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 1, .dword = 0x3fe05ff4u).value),
+        static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 2, .dword = 0x3fa0ebeeu).value),
+        static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 3, .dword = 0x3f5193edu).value),
+        static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 4, .dword = 0x3f0243f0u).value),
+    };
+    st = emit_pkt4(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0u).reg, bicubic_weights, 5);
+    if (st != NM_EMIT_OK) return st;
+
+    // 4. Adreno 740 static registers via PKT4 (matching Mesa tu6_init_static_regs & golden
+    //    Turnip captures; avoids emitting PKT4-only mode/cntl regs inside CP_CONTEXT_REG_BUNCH).
+    const struct fd_reg_pair static_ctx[] = {
+        SP_HLSQ_MODE_CNTL(A7XX, .dword = 0u),
+        SP_UNKNOWN_AB01(A7XX, .dword = 0u),
+        SP_UNKNOWN_AB22(A7XX, .dword = 0u),
+        SP_UNKNOWN_B310(A7XX, .dword = 0u),
+        SP_GFX_USIZE(A7XX, .dword = 0u),
+        A6XX_SP_UNKNOWN_A9A8(.dword = 0u),
+        A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL),
+        A6XX_VFD_MODE_CNTL(.vertex = true, .instance = true),
+        A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS),
+        TPL1_MODE_CNTL(
+            A7XX,
+            .isammode = ISAMMODE_GL,
+            .texcoordroundmode = COORD_TRUNCATE,
+            .arraycoordroundmode = COORD_TRUNCATE,
+            .nearestmipsnap = CLAMP_ROUND_TRUNCATE,
+            .destdatatypeoverride = true,
+        ),
+        A6XX_TPL1_PS_ROTATION_CNTL(.dword = 0u),
+        A6XX_TPL1_PS_SWIZZLE_CNTL(.dword = 0u),
+        A6XX_RB_MODE_CNTL(.dword = 0x00000010u),
+        GRAS_MODE_CNTL(A7XX, .dword = 0x2u),
+        A6XX_RB_UNKNOWN_8818(.dword = 0u),
+        A6XX_RB_ALPHA_TEST_CNTL(.dword = 0u),
+        RB_LRZ_CNTL2(A7XX, .dword = 0u),
+        GRAS_LRZ_QUALITY_LOOKUP_TABLE_REG(A7XX, 0, .dword = 0x09510840u),
+        GRAS_LRZ_QUALITY_LOOKUP_TABLE_REG(A7XX, 1, .dword = 0x00000a62u),
+        GRAS_QUALITY_BUFFER_INFO(A7XX, .dword = 0u),
+        GRAS_QUALITY_BUFFER_DIMENSION(A7XX, .dword = 0u),
+        GRAS_QUALITY_BUFFER_PITCH(A7XX, .dword = 0u),
+        GRAS_VRS_CONFIG(A7XX, .dword = 0u),
+        A6XX_RB_VRS_CONFIG(.dword = 0u),
+        SP_VRS_CONFIG(A7XX, .dword = 0u),
+        GRAS_SU_CONSERVATIVE_RAS_CNTL(A7XX, .dword = 0u),
+        GRAS_SU_VS_SIV_CNTL(A7XX, .dword = 0u),
+        GRAS_CL_VS_CLIP_CULL_DISTANCE(A7XX, .dword = 0u),
+        GRAS_SU_RENDER_CNTL(A7XX, .dword = 0u),
+        SP_RENDER_CNTL(A7XX, .dword = 0u),
+        VPC_REPLACE_MODE_CNTL(A7XX, .dword = 0u),
+        VPC_ROTATION_CNTL(A7XX, .dword = 0u),
+        VPC_SO_OVERRIDE(A7XX, .disable = true),
+        VPC_SO_CNTL(A7XX, .dword = 0u),
+        VPC_SO_MAPPING_WPTR(A7XX, .dword = 0u),
+        VPC_RAST_STREAM_CNTL(A7XX, .dword = 0u),
+        VPC_RAST_STREAM_CNTL_V2(A7XX, .dword = 0u),
+        VPC_PC_CNTL(A7XX, .dword = 0u),
+        VPC_STEREO_RENDERING_VIEWMASK(A7XX, .dword = 0u),
+        VPC_UNKNOWN_CNTL(A7XX, .dword = 0u),
+        PC_CNTL(A7XX, .dword = 0u),
+        PC_DS_PARAM(A7XX, .dword = 0u),
+        PC_PS_CNTL(A7XX, .dword = 0u),
+        PC_DGEN_SO_CNTL(A7XX, .dword = 0u),
+        PC_DGEN_SU_CONSERVATIVE_RAS_CNTL(A7XX, .dword = 0u),
+        PC_HS_BUFFER_SIZE(A7XX, .dword = 0x20000u),
+        PC_TF_BUFFER_SIZE(A7XX, .dword = 0x2000u),
+        SP_HS_CONST_CONFIG(A7XX, .dword = 0u),
+        SP_DS_CONST_CONFIG(A7XX, .dword = 0u),
+        SP_GS_CONST_CONFIG(A7XX, .dword = 0u),
+        SP_VS_VGS_CNTL(A7XX, .dword = 0u),
+        SP_PS_VGS_CNTL(A7XX, .dword = 0u),
+        SP_PS_OUTPUT_CONST_CNTL(A7XX, .dword = 0u),
+        SP_PS_OUTPUT_CONST_MASK(A7XX, .dword = 0u),
+        A6XX_RB_PS_OUTPUT_CNTL(.dword = 0u),
+        A6XX_SP_PS_CNTL_0(.dword = 0u),
+        SP_VS_CONST_CONFIG(A7XX, .constlen = 8u, .enabled = true),
+        A6XX_RB_DEPTH_BOUND_MIN(.dword = 0u),
+        A6XX_RB_DEPTH_BOUND_MAX(.dword = 0u),
+        GRAS_SU_POLY_OFFSET_SCALE(A7XX, .dword = 0u),
+        GRAS_SU_POLY_OFFSET_OFFSET(A7XX, .dword = 0u),
+        GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(A7XX, .dword = 0u),
+    };
+    for (const auto &r : static_ctx) {
+        st = emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+    const auto qbuf_base = __GRAS_QUALITY_BUFFER_BASE<A7XX>({.qword = 0u});
+    const uint32_t qbuf_zero[2] = {0u, 0u};
+    st = emit_pkt4(qbuf_base.reg, qbuf_zero, 2);
+    if (st != NM_EMIT_OK) return st;
+    // Zero VFD_VERTEX_BUFFER[0..31].SIZE to prevent fetching inherited stale VFD bases (fd6_emit.cc:1017).
+    for (uint32_t i = 0; i < 32u; ++i) {
+        st = emit_reg32(A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u));
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // 4. Disable stale CP draw state groups + reset IB2 skip + visibility override
+    //    (Mesa tu_cmd_buffer.cc:2152-2157, 3317-3326, golden sub9.txt:253-256).
+    const uint32_t dis_ds[3] = {
+        static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
+        0u,
+        0u,
+    };
+    st = emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t skip_ib2_off = 0u;
+    st = emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t vis_override_on = 1u;
+    st = emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override_on, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    // On Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true), initialize Sysmem CCU + VPC
+    // attribute buffer registers on CP_SET_THREAD_BOTH before switching to BR-only
+    // (Mesa 85fda3b36405 tu_cmd_buffer.cc:2501-2502).
+    if (a750) {
+        const auto ccu_sys = RB_CCU_CACHE_CNTL(
+            A7XX,
+            .depth_offset_hi = 0,
+            .color_offset_hi = 0,
+            .depth_cache_size = CCU_CACHE_SIZE_FULL,
+            .depth_offset = 0,
+            .color_cache_size = CCU_CACHE_SIZE_FULL,
+            .color_offset = 0x180000u,
+        );
+        st = emit_reg32(ccu_sys);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_a750_vpc_attr_buf(false, true);
+        if (st != NM_EMIT_OK) return st;
+    }
+
+    // After shared BOTH-thread static init completes, switch to BR-only with concurrent binning
+    // disabled (Mesa tu_cmd_buffer.cc:2536, golden 01_desktop_idle__pid169__sub1.txt:261-262).
+    const uint32_t br_only =
+        CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+        CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+    st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    hw_3d_init_emitted_ = true;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads) {
+    if (!is_a750()) {
+        return NM_EMIT_OK;
+    }
+    const uint32_t sz = gmem ? NM_A750_GMEM_VPC_ATTR_SIZE : NM_A750_SYSMEM_VPC_ATTR_SIZE;
+    const uint32_t base = gmem ? NM_A750_GMEM_VPC_ATTR_OFFSET : NM_A750_SYSMEM_VPC_ATTR_OFFSET;
+    NmEmitStatus st = NM_EMIT_OK;
+    if (!already_both_threads) {
+        const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
+        st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
+        if (st != NM_EMIT_OK) return st;
+    }
+    const auto r_vpc_sz = VPC_ATTR_BUF_GMEM_SIZE(A7XX, .vpc_attr_buf_gmem_size = sz);
+    const auto r_vpc_base = VPC_ATTR_BUF_GMEM_BASE(A7XX, .vpc_attr_buf_gmem_base = base);
+    const auto r_pc_sz = PC_ATTR_BUF_GMEM_SIZE(A7XX, .pc_attr_buf_gmem_size = sz);
+    const std::vector<std::pair<uint32_t, uint32_t>> bunch = {
+        {r_vpc_sz.reg, static_cast<uint32_t>(r_vpc_sz.value)},
+        {r_vpc_base.reg, static_cast<uint32_t>(r_vpc_base.value)},
+        {r_pc_sz.reg, static_cast<uint32_t>(r_pc_sz.value)},
+    };
+    st = emit_context_reg_bunch(bunch);
+    if (st != NM_EMIT_OK) return st;
+    if (!already_both_threads) {
+        const uint32_t br_only =
+            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+        st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState &state) {
+    // Complete A740 compute pipeline state via Mesa A7XX/A6XX generated pack builders,
+    // cross-checked against golden silicon capture 07_api_boundary__pid2909__sub11.txt.
+    // Enforce exact hardware bitfield limits so Mesa pack helpers never overflow/assert (#179.5).
+    if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
+        state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
+        state.half_regs > 63u || state.branchstack > 63u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (state.pvtmem_size_per_item != 0u || state.pvtmem_total_size != 0u || state.pvtmem_va != 0ULL) {
+        if (state.pvtmem_va == 0ULL || state.pvtmem_size_per_item == 0u ||
+            state.pvtmem_total_size == 0u ||
+            (state.pvtmem_size_per_item & 0x1FFu) != 0u ||
+            (state.pvtmem_total_size & 0xFFFu) != 0u ||
+            (state.pvtmem_stack_offset & 0x7FFu) != 0u ||
+            (state.pvtmem_size_per_item >> 9u) > 0xFFu ||
+            (state.pvtmem_total_size >> 12u) > 0x3FFFFu ||
+            (state.pvtmem_stack_offset >> 11u) > 0x7FFFFu) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+    }
+    const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
+    enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
+    if (state.constlen_vec4s > 256) {
+        ram_mode = CONSTLEN_512;
+    } else if (state.constlen_vec4s > 192) {
+        ram_mode = CONSTLEN_256;
+    } else if (state.constlen_vec4s > 128) {
+        ram_mode = CONSTLEN_192;
+    }
+
+    const auto sp_mode = A6XX_SP_MODE_CNTL(
+        .constant_demotion_enable = true,
+        .isammode = ISAMMODE_GL,
+    );
+    const auto sp_update = SP_UPDATE_CNTL(
+        A7XX,
+        .cs_state = true,
+        .cs_uav = true,
+    );
+    const auto cs_const_cfg = SP_CS_CONST_CONFIG(
+        A7XX,
+        .constlen = state.constlen_vec4s,
+        .enabled = true,
+        .read_imm_shared_consts = true,
+    );
+    const auto cs_config = A6XX_SP_CS_CONFIG(
+        .bindless_tex = state.bindless_tex,
+        .bindless_samp = state.bindless_samp,
+        .bindless_uav = state.bindless_uav,
+        .bindless_ubo = state.bindless_ubo,
+        .enabled = true,
+        .ntex = state.ntex,
+        .nsamp = state.nsamp,
+        .nuav = state.nuav,
+    );
+    const auto cs_cntl_0 = A6XX_SP_CS_CNTL_0(
+        .threadmode = MULTI,
+        .halfregfootprint = state.half_regs,
+        .fullregfootprint = state.full_regs,
+        .branchstack = state.branchstack,
+        .threadsize = ts,
+        .earlypreamble = state.early_preamble,
+        .mergedregs = true,
+    );
+    const auto cs_instr_size = A6XX_SP_CS_INSTR_SIZE(
+        .sp_cs_instr_size = state.instrlen > 0 ? state.instrlen : 1u,
+    );
+    const auto cs_pc_offset = A6XX_SP_CS_PROGRAM_COUNTER_OFFSET(
+        .sp_cs_program_counter_offset = 0,
+    );
+    const auto cs_base = pack_A6XX_SP_CS_BASE({.qword = state.shader_va});
+    const auto cs_pvt_param = A6XX_SP_CS_PVT_MEM_PARAM(
+        .memsizeperitem = state.pvtmem_size_per_item,
+        .hwstacksizeperthread = state.pvtmem_hw_stack_size,
+    );
+    const auto cs_pvt_base = pack_A6XX_SP_CS_PVT_MEM_BASE({.qword = state.pvtmem_va});
+    const auto cs_pvt_size = A6XX_SP_CS_PVT_MEM_SIZE(
+        .totalpvtmemsize = state.pvtmem_total_size,
+        .perwavememlayout = state.pvtmem_per_wave,
+    );
+    const auto cs_pvt_stack = A6XX_SP_CS_PVT_MEM_STACK_OFFSET(
+        .offset = state.pvtmem_stack_offset,
+    );
+    const auto cs_vgs = SP_CS_VGS_CNTL(A7XX, .dword = 0);
+    const auto cs_cntl_1 = A6XX_SP_CS_CNTL_1(
+        .shared_size = state.shared_size_blocks,
+        .constantrammode = ram_mode,
+    );
+    const auto cs_wge = SP_CS_WGE_CNTL(
+        A7XX,
+        .linearlocalidregid = state.linear_local_id_regid,
+        .threadsize = ts,
+        .workgrouprastorderzfirsten = state.wg_rast_z_first,
+        .wgtilewidth = state.wg_tile_width > 0 ? state.wg_tile_width : 4u,
+        .wgtileheight = state.wg_tile_height > 0 ? state.wg_tile_height : 4u,
+    );
+    // #237.5 (Mesa tu_shader.cc:2227-2230): SP_CS_WIE_CNTL_0 targets shared GPRs (r48..r55 = 0xC0..0xDF)
+    // or disabled sentinel r63.x (0xFC) — NEVER c[] driver-param offsets (e.g. 0x00/0x08), which would
+    // overwrite LOCALIDREGID (r0.x) and r2.x on real Adreno 740 silicon!
+    auto is_valid_wie_shared_gpr = [](uint32_t reg) {
+        return reg == 0xFCu || (reg >= 0xC0u && reg < 0xE0u);
+    };
+    if (!is_valid_wie_shared_gpr(state.wgid_constid) ||
+        !is_valid_wie_shared_gpr(state.wgsize_constid) ||
+        !is_valid_wie_shared_gpr(state.wgoffset_constid)) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const auto cs_wie_0 = A6XX_SP_CS_WIE_CNTL_0(
+        .wgidconstid = state.wgid_constid,
+        .wgsizeconstid = state.wgsize_constid,
+        .wgoffsetconstid = state.wgoffset_constid,
+        .localidregid = state.local_id_regid,
+    );
+    const auto cs_wie_1 = SP_CS_WIE_CNTL_1(
+        A7XX,
+        .linearlocalidregid = state.linear_local_id_regid,
+        .threadsize = ts,
+        .workitemrastorder = state.workitem_rast_tiled
+            ? WORKITEMRASTORDER_TILED
+            : WORKITEMRASTORDER_LINEAR,
+    );
+    // Mesa tu_shader.cc:2225 & golden 07_api_boundary__pid2909__sub5.txt:2997 (A-P0.4):
+    // always emit SP_PS_WAVE_CNTL = THREAD64 alongside compute pipeline state.
+    const auto ps_wave_cs = SP_PS_WAVE_CNTL(
+        A7XX,
+        .threadsize = THREAD64,
+        .varyings = false,
+    );
+
+    std::vector<std::pair<uint32_t, uint32_t>> bunch = {
+        {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
+        {sp_update.reg, static_cast<uint32_t>(sp_update.value)},
+        {cs_const_cfg.reg, static_cast<uint32_t>(cs_const_cfg.value)},
+        {cs_config.reg, static_cast<uint32_t>(cs_config.value)},
+        {cs_cntl_0.reg, static_cast<uint32_t>(cs_cntl_0.value)},
+        {cs_instr_size.reg, static_cast<uint32_t>(cs_instr_size.value)},
+        {cs_pc_offset.reg, static_cast<uint32_t>(cs_pc_offset.value)},
+        {cs_base.reg, static_cast<uint32_t>(cs_base.value & 0xFFFFFFFFu)},
+        {cs_base.reg + 1, static_cast<uint32_t>((cs_base.value >> 32) & 0xFFFFFFFFu)},
+        {cs_pvt_param.reg, static_cast<uint32_t>(cs_pvt_param.value)},
+        {cs_pvt_base.reg, static_cast<uint32_t>(cs_pvt_base.value & 0xFFFFFFFFu)},
+        {cs_pvt_base.reg + 1, static_cast<uint32_t>((cs_pvt_base.value >> 32) & 0xFFFFFFFFu)},
+        {cs_pvt_size.reg, static_cast<uint32_t>(cs_pvt_size.value)},
+        {cs_pvt_stack.reg, static_cast<uint32_t>(cs_pvt_stack.value)},
+        {cs_vgs.reg, static_cast<uint32_t>(cs_vgs.value)},
+        {cs_cntl_1.reg, static_cast<uint32_t>(cs_cntl_1.value)},
+        {cs_wge.reg, static_cast<uint32_t>(cs_wge.value)},
+        {cs_wie_0.reg, static_cast<uint32_t>(cs_wie_0.value)},
+        {cs_wie_1.reg, static_cast<uint32_t>(cs_wie_1.value)},
+    };
+    NmEmitStatus st = emit_context_reg_bunch(bunch);
+    if (st != NM_EMIT_OK) return st;
+    return emit_reg32(ps_wave_cs);
+}
+
+NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
+    if (in_pass()) {
+        return NM_EMIT_ERR_UNSPLITTABLE_PASS;
+    }
+    if (segment_open_) {
+        NmEmitStatus st = close_current_segment(false);
+        if (st != NM_EMIT_OK) return st;
+    }
+    out = std::move(batch_);
+    return NM_EMIT_OK;
+}
+
+} // namespace nm::pm4

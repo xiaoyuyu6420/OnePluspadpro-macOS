@@ -1,0 +1,51 @@
+Map the stock OPD2404 splash reservation as Normal non-cacheable memory.
+GOP transfer 15 took 4784430 us to write 25440000 bytes through the device
+mapping. Keep the early boot console and later framebuffer mappings identical.
+
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -1954,6 +1954,17 @@
+ }
+ #endif /* XNU_MONITOR */
+ 
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++/* Stock FDT /reserved-memory/splash_region, outside the managed RAM aperture. */
++static inline bool
++opd2404_scanout_pa(pmap_paddr_t pa)
++{
++	return pa >= 0xd5100000 && pa < 0xd7c00000;
++}
++
++#define OPD2404_SCANOUT_MEM_ATTR (ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_PTE_SH(SH_OUTER_MEMORY))
++#endif
++
+ vm_map_address_t
+ pmap_map_bd_with_options(
+ 	vm_map_address_t virt,
+@@ -2047,6 +2058,13 @@
+ 		}
+ #else /* !XNU_MONITOR */
+ 		pte = tmplate;
++#endif
++
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++		/* The boot console can map the same framebuffer before Mach VM starts. */
++		if (opd2404_scanout_pa(paddr)) {
++			pte = (pte & ~(ARM_PTE_ATTRINDXMASK | ARM_PTE_SHMASK)) | OPD2404_SCANOUT_MEM_ATTR;
++		}
+ #endif
+ 
+ 		assert(!ARM_PTE_IS_COMPRESSED(*ptep, ptep));
+@@ -6056,6 +6074,12 @@
+ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ {
+ 	pt_entry_t pte;
++
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++	if (opd2404_scanout_pa(pa)) {
++		return OPD2404_SCANOUT_MEM_ATTR | ARM_PTE_NX | ARM_PTE_PNX;
++	}
++#endif
+ 
+ 	switch (wimg & (VM_WIMG_MASK)) {
+ 	case VM_WIMG_IO:

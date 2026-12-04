@@ -1,0 +1,315 @@
+schema_version = 1
+
+[device]
+name = "opd2404"
+soc = "SM8650"
+os_profile = "macos-27.3-26C5035r"
+summary = "OnePlus Pad Pro with 12 GB RAM and 256 GB UFS. The macOS profile reached the native 16 KiB arm64e desktop with all eight cores online. Read HANDOFF.md for the verified feature envelope, build inputs and recovery procedure."
+
+[[area]]
+id = "configuration"
+status = "implemented"
+components = ["ArmDTPlatform","ArmCpu","SoftwareAES","XnuPrelink","DarwinBoot","ShengUfs","VirtioMmioBlock","VerifiedRoot","RamBlock","GopFramebuffer"]
+paths = ["board.toml","feeds.toml","configs/opd2404_macos_defconfig","patches/xnu/series"]
+inputs = ["SM8650, target-board stock inputs, pinned UniXNU feeds and matching macOS 26C5035r inputs."]
+configuration = ["Resolve board.toml, the macOS defconfig and patch series with the isolated Linux arm64e profile."]
+procedure = ["Resolve the component graph, then assemble the firmware, XNU and boot payload."]
+findings = ["The board profile has reached the native macOS desktop."]
+completion = ["Retain source and build manifests with strict prelink and explicit board selection."]
+limits = ["Each hardware variant requires separate stock inputs and qualification."]
+next_action = ["Reproduce a clean host build with the documented inputs."]
+evidence = [{ kind = "source", reference = "board.toml", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "firmware"
+status = "implemented"
+components = ["DarwinBoot"]
+paths = ["firmware/Platforms/OnePlus/caihongPkg/caihong.dsc","firmware/patches/**","scripts/build_pad_firmware_probe.py"]
+inputs = ["Matching stock boot resources, Project Mu and DarwinBoot."]
+configuration = ["Board UEFI carrier with PSCI, EFI map, GOP and UFS boot handoff."]
+procedure = ["Assemble the carrier and temporarily boot with a matching, verified UFS Boot payload."]
+findings = ["Android recovery and macOS re-entry have been observed."]
+completion = ["Verify mode, boot target and EFI handoff before touching persistent volumes."]
+limits = ["Carrier, stock firmware and payload compatibility are target-specific."]
+next_action = ["Repeat guarded re-entry using the published source recipe."]
+evidence = [{ kind = "source", reference = "firmware/Platforms/OnePlus/caihongPkg/caihong.dsc", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "cpu"
+status = "implemented"
+components = ["ArmCpu","ArmDTPlatform"]
+paths = ["package/PadCpuFreq.cpp","dts/**","patches/xnu/opd2404-native-16k.patch","patches/xnu/opd2404-edge-scheduler.patch"]
+inputs = ["Stock CPU affinities, GIC wiring, generic timer and OEM EPSS levels."]
+configuration = ["16 KiB ARM64e XNU and board interrupt routes; optional weighted Edge policy."]
+procedure = ["Compare online cores with the ADT and collect normalized utilization and frequency per cluster."]
+findings = ["Six performance and two efficiency cores came online; weighted scheduling improved a short paired workload."]
+completion = ["Verify all cores and stable interrupt delivery under mixed sustained load."]
+limits = ["Short improvements do not establish a battery or thermal gain."]
+next_action = ["Compare same-kernel policy arms at matched power and temperature."]
+evidence = [{ kind = "source", reference = "package/PadCpuFreq.cpp", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "memory"
+status = "implemented"
+components = []
+paths = ["firmware/patches/darwinboot-opd2404-efi-memory-audit.patch","scripts/pad_efi_memory_audit.py","patches/xnu/opd2404-native-16k.patch"]
+inputs = ["Target stock FDT reservations, final EFI descriptors and per-engine DMA constraints."]
+configuration = ["Native 16 KiB CPU translations; retain existing firmware and DMA reservations."]
+procedure = ["Identify compile granule, runtime page size and final EFI descriptor ownership independently."]
+findings = ["About 10.36 GiB was visible to XNU; examined EFI regions yielded no proven additional reclaim."]
+completion = ["Keep page-size evidence and account for reservations by owner before changing admission."]
+limits = ["The allocation audit provides no license to reclaim ambiguous or runtime ranges."]
+next_action = ["Retain reservations; qualify swap separately under bounded pressure."]
+evidence = [{ kind = "source", reference = "firmware/patches/darwinboot-opd2404-efi-memory-audit.patch", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "storage"
+status = "implemented"
+components = ["SoftwareAES","ShengUfs","VirtioMmioBlock","VerifiedRoot","RamBlock"]
+paths = ["package/DirectUfsData.inc","package/PadUfsSmmu.h","scripts/install_pad_ufs.py","scripts/install_pad_data.py"]
+inputs = ["Native UFS host, board PHY/clock/SMMU setup and independently verified target partition geometry."]
+configuration = ["Separate Boot FAT, verified APFS root and persistent writable Data."]
+procedure = ["Validate ownership and recovery, read back Boot, then confirm root and Data persistence after re-entry."]
+findings = ["Native UFS boot and APFS Data persistence across Android and macOS re-entry were observed."]
+completion = ["Verify full Boot readback and prove Root, Data and Android partitions survived rollback."]
+limits = ["Initial GPT changes and alternative storage modes require target-specific qualification."]
+next_action = ["Stress guarded Data I/O and fail-safe timeout recovery without risking user data."]
+evidence = [{ kind = "source", reference = "package/DirectUfsData.inc", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "macos-boot"
+status = "implemented"
+components = ["AppleKeyStoreState","SoftwareAES"]
+paths = ["scripts/build_pad_storage_payload.py","scripts/start_pad_12g_macos.py","scripts/make_pad_data_linux.py"]
+inputs = ["Matching kernel, signed root assets, ADT, addons and persistent APFS Data."]
+configuration = ["Temporary carrier boot against an existing verified UFS layout."]
+procedure = ["Verify manifest, enter macOS, unlock the desktop and confirm Android rollback."]
+findings = ["A native unlocked desktop was reached from internal UFS."]
+completion = ["Boot and return to Android reproducibly with verified Data preservation."]
+limits = ["Desktop entry validates this board profile; new layout and clean provisioning still need qualification."]
+next_action = ["Repeat the rollback and reinstall gate for any release candidate."]
+evidence = [{ kind = "source", reference = "scripts/build_pad_storage_payload.py", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "display"
+status = "implemented"
+components = ["GopFramebuffer"]
+paths = ["package/PadDpuScanout.inc","package/PadDpuVblank.inc","package/PadDpuMap.inc","package/PadBacklightService.cpp"]
+inputs = ["Stock dual-DSI panel timing, DPU route, A750 fences and backlight calibration."]
+configuration = ["3000 x 2120 at 120 Hz direct scanout; 60 Hz GOP fallback; CoreBrightness control."]
+procedure = ["Confirm timer, hardware VBlank, DPU latches, mode recovery and brightness floor."]
+findings = ["120 Hz panel operation and direct scanout were observed; desktop frame intervals can span multiple refresh periods."]
+completion = ["Verify mode readback, latch progress and safe rollback before accepting a new timing."]
+limits = ["144 Hz remains experimental and requires synchronized dual-link/panel transitions and confirmed fallback."]
+next_action = ["Improve frame pacing on the verified native mode before qualifying 144 Hz."]
+evidence = [{ kind = "source", reference = "package/PadDpuScanout.inc", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "input"
+status = "implemented"
+components = ["QcomGeniSpi"]
+paths = ["package/PadPogoTrackpad.inc","package/PadPogoUart.inc","package/PadPanelPen.inc","scripts/prepare_pad_touch_inputs.py"]
+inputs = ["Target touch/panel wiring and official magnetic keyboard and trackpad."]
+configuration = ["Native multitouch HID over the board paths and optional 16 ms active Pogo watchdog."]
+procedure = ["Exercise cursor, gestures, typing and idle-to-first-input; compare fallback reads with IRQ counters."]
+findings = ["Typing and native Pogo trackpad use were observed; fallback recovered data at the shorter interval."]
+completion = ["Validate reconnect, sleep recovery and first-input latency before setting a new default."]
+limits = ["Long-session comparison, idle power and pen qualification remain open."]
+next_action = ["Compare the active watchdog options at native 120 Hz."]
+evidence = [{ kind = "source", reference = "package/PadPogoTrackpad.inc", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "keystore-state"
+status = "planned"
+components = ["AppleKeyStoreState"]
+paths = ["package/PadKeyStoreDeviceState.inc","package/PadKeyStoreConfiguration.inc","package/PadKeyStoreOutput.inc"]
+inputs = ["AppleKeyStore platform contract and build-matched state."]
+configuration = ["Stage board service and collect read-only startup state."]
+procedure = ["Validate platform state separately from proving that the desktop launches."]
+findings = ["Desktop access alone does not establish the complete AppleKeyStore path."]
+completion = ["Preserve state across ordinary restart, rollback and reprovisioning."]
+limits = ["Existing support is scoped to the demonstrated boot flow."]
+next_action = ["Record standalone state continuity without exporting any keys."]
+evidence = [{ kind = "source", reference = "package/PadKeyStoreDeviceState.inc", result = "Implementation inputs and current scope." }]
+
+[[area]]
+id = "login-session"
+status = "implemented"
+components = ["XnuPrelink"]
+paths = ["package/PadUfsBootTrace.inc","patches/xnu/opd2404-authd-peer-trace.patch"]
+inputs = ["Matching macOS userspace, boot assets and initialized APFS Data."]
+configuration = ["Keep the macOS system image intact and record session milestones."]
+procedure = ["Boot, unlock, verify Finder and the Dock, and restart through the documented recovery route."]
+findings = ["The native desktop was unlocked and used on the target hardware."]
+completion = ["Require a usable graphical session and repeated restart."]
+limits = ["Desktop reachability does not establish all application or security-service behavior."]
+next_action = ["Repeat interactive login and lock after sleep is qualified."]
+evidence = [{ kind = "source", reference = "package/PadUfsBootTrace.inc", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "gpu"
+status = "implemented"
+components = ["ArmSmmu4K","AdrenoFirmware","AdrenoPM4","Adreno740","AdrenoMetal"]
+paths = ["drivers/PadNativeMetal/","package/PadA750Dcvs.inc","package/PadA750CacheRanges.inc","package/PadDpuVblank.inc"]
+inputs = ["Board A750/GMU, matching firmware, IOVA ownership, signed Metal runtime and DPU handoff."]
+configuration = ["Route 3 AIR to NIR/IR3, native PM4 submission, fenced scanout and stock frequency limits."]
+procedure = ["Associate Metal workloads and fences with DPU latches using same-boot records."]
+findings = ["Native GPU jobs and compositor workloads ran without a Vulkan or Turnip runtime."]
+completion = ["Qualify frame pacing and map/latch recovery over sustained workloads."]
+limits = ["Some paths wait across refresh periods; optional DVFS and cache experiments need paired evidence."]
+next_action = ["Measure each policy against the same 120 Hz control."]
+evidence = [{ kind = "source", reference = "drivers/PadNativeMetal/", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "network"
+status = "implemented"
+components = ["Ath12kWifi","QcaBluetooth"]
+paths = ["package/PadBluetooth.cpp","scripts/build_pad_ath12k.py","scripts/build_pad_bluetooth.py"]
+inputs = ["Stock Wi-Fi/BT firmware, board PCIe/UART and per-unit calibration inputs."]
+configuration = ["Native ath12k Wi-Fi and Qualcomm Bluetooth UART/HCI."]
+procedure = ["Associate to a test network, obtain DHCP, transfer data and independently qualify Bluetooth peripherals."]
+findings = ["Wi-Fi data transfer and Bluetooth controller/HCI communication were observed."]
+completion = ["Verify sustained transfer, reconnect, and actual Bluetooth accessory traffic."]
+limits = ["Bluetooth pairing and suspend/reconnect coverage remain incomplete."]
+next_action = ["Qualify common input and audio accessories individually."]
+evidence = [{ kind = "source", reference = "package/PadBluetooth.cpp", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "audio"
+status = "implemented"
+components = []
+paths = ["package/PadAudio.cpp","package/PadAudioService.cpp","scripts/build_pad_audio_hal.py"]
+inputs = ["Board ADSP/codec and amplifier routes, stock firmware and matching HAL."]
+configuration = ["Native board playback path to internal speakers."]
+procedure = ["Exercise left and right playback, volume changes and repeated route changes."]
+findings = ["Internal 48 kHz stereo playback was observed."]
+completion = ["Confirm prolonged playback, capture and route recovery independently."]
+limits = ["Microphone capture and external audio routes require qualification."]
+next_action = ["Verify macOS application capture and resume playback."]
+evidence = [{ kind = "source", reference = "package/PadAudio.cpp", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "power"
+status = "implemented"
+components = []
+paths = ["package/PadPmicGlink.cpp","package/PadPlatformSleep.cpp","package/PadThermal.cpp","package/PadBacklightService.cpp"]
+inputs = ["Target PMIC firmware contract, battery telemetry, power-key wake route and TSENS data."]
+configuration = ["Read-only charger telemetry and opt-in platform sleep; retain OEM frequency and thermal bounds."]
+procedure = ["Measure display off/wake separately from system suspend, and compare equivalent charger conditions."]
+findings = ["Display off/resume was observed; a host USB port supplied insufficient power for net charging under load."]
+completion = ["Verify system suspend, timed and key wake, peripheral reconnect and under-load charging."]
+limits = ["OEM fast-charge parity and platform suspend remain unqualified."]
+next_action = ["Capture matching Android/macOS charger telemetry; qualify timed wake first."]
+evidence = [{ kind = "source", reference = "package/PadPmicGlink.cpp", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "packaging"
+status = "implemented"
+components = ["XnuPrelink"]
+paths = ["scripts/build_pad_storage_kernel.py","scripts/build_pad_storage_payload.py","scripts/prelink_pad_kernel.py","configs/opd2404_macos_defconfig"]
+inputs = ["Pinned XNU, ABI inputs and separately acquired macOS 27.3 assets."]
+configuration = ["Compose arm64e XNU, ADT, addons, trust and verified Boot FAT with ordered patches."]
+procedure = ["Build with manifest, verify strict prelink and compare unpacked FAT members to source outputs."]
+findings = ["Host builds produced matching strict-prelink arm64e artifacts with native 16 KiB configuration."]
+completion = ["Preserve PAC, record all input digests and validate the actual assembled image."]
+limits = ["Public source relies on separately acquired OS, vendor firmware and signing inputs."]
+next_action = ["Reproduce from a clean isolated environment using the handoff commands."]
+evidence = [{ kind = "source", reference = "scripts/build_pad_storage_kernel.py", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "diagnostics"
+status = "implemented"
+components = []
+paths = ["scripts/read_pad_boot_trace.py","package/PadUfsBootTrace.inc","patches/xnu/series"]
+inputs = ["Paired payload manifest and complete Boot readback or same-boot live snapshot."]
+configuration = ["Correlate boot checkpoints, CPU, storage, input, charger, GPU and display events."]
+procedure = ["Safely capture Boot readback after failure, parse offline, and preserve comparable live counters."]
+findings = ["Diagnostics distinguish early boot failure, desktop arrival and later runtime behavior."]
+completion = ["Tie observations to the exact candidate and record the limits of each probe."]
+limits = ["Early failures can precede trace initialization; raw logs contain private fields."]
+next_action = ["Publish scrubbed summaries and use paired captures for performance comparisons."]
+evidence = [{ kind = "source", reference = "scripts/read_pad_boot_trace.py", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "cellular"
+status = "not-applicable"
+components = []
+paths = []
+inputs = ["The validated tablet configuration is Wi-Fi only."]
+configuration = ["No cellular component is selected."]
+procedure = ["Check the target product configuration before applying this scope."]
+findings = ["Cellular support lies outside this board profile."]
+completion = ["The board description identifies its network hardware."]
+limits = ["The validated board has no cellular service target."]
+next_action = ["Qualify separately if a distinct cellular model is added."]
+evidence = []
+
+[[area]]
+id = "video"
+status = "implemented"
+components = ["QcomIris"]
+paths = ["package/PadIris33.cpp","package/PadIrisPlatform.cpp","package/PadIrisFirmware.c","scripts/stage_pad_iris_firmware.py"]
+inputs = ["IRIS33 HFI, stock signed firmware, DMA and VideoToolbox integration."]
+configuration = ["Separate optional IRIS33 qualification path with ordinary fallback."]
+procedure = ["Run bounded client attempts and count real VPU inputs, outputs and completed pictures."]
+findings = ["The qualified client attempt reached PAS metadata initialization and yielded no hardware frames."]
+completion = ["Require repeatable hardware decode with completed frames before claiming acceleration."]
+limits = ["Firmware authentication and live workload qualification remain open."]
+next_action = ["Verify first-failure details and the below-4 GiB metadata candidate independently."]
+evidence = [{ kind = "source", reference = "package/PadIris33.cpp", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "camera"
+status = "implemented"
+components = ["XnuPrelink"]
+paths = ["package/PadCamera.cpp","package/PadVirtualUvc.cpp","scripts/pad_uvc_build.py","BUILD-INPUTS.md"]
+inputs = ["Target sensor, CSI/ISP routing and build-matched UVC ABI."]
+configuration = ["Board sensor and virtual UVC implementation are available for qualification."]
+procedure = ["Check sensor and pipeline milestones before exercising macOS client streaming."]
+findings = ["The source establishes the probe and UVC entry; integrated desktop streaming remains unverified."]
+completion = ["Require real frames in a macOS camera client and repeat reconnect."]
+limits = ["Image pipeline, capture reliability and suspend recovery require device evidence."]
+next_action = ["Capture a bounded qualification run on the integrated sensor."]
+evidence = [{ kind = "source", reference = "package/PadCamera.cpp", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "usb"
+status = "implemented"
+components = ["XnuPrelink"]
+paths = ["package/PadUsbDwc3.cpp","package/PadPmicGlink.cpp","package/PadUsbPhyTables.h","scripts/pad_usb_build.py"]
+inputs = ["Board DWC3, PHY configuration and PMIC GLINK/UCSI."]
+configuration = ["Board controller and Type-C partner telemetry with scoped runtime assembly."]
+procedure = ["Verify host mode, then independently measure enumerations, transfers, detach and role transitions."]
+findings = ["Controller and Type-C status are observable; complete role coverage remains open."]
+completion = ["Verify peripheral, hub, transfer, role switch and suspend/reconnect behavior."]
+limits = ["Type-C attachment alone does not establish peripheral mode or USB-PD parity."]
+next_action = ["Compare both roles with controlled, known accessories."]
+evidence = [{ kind = "source", reference = "package/PadUsbDwc3.cpp", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "android-root"
+status = "implemented"
+components = ["AndroidBoot"]
+paths = ["HANDOFF.md","scripts/start_pad_12g_macos.py","scripts/install_pad_ufs.py"]
+inputs = ["Target-bound stock Android boot, independent restoration material and authorized root."]
+configuration = ["Use rooted Android for the guarded temporary carrier and existing Boot update flow."]
+procedure = ["Before any destructive work, verify this target's binding, stock boot availability and recovery prerequisites."]
+findings = ["The qualified target returned to Android and allowed repeated guarded macOS boot."]
+completion = ["Prove restoration on the target while preserving both Android and macOS Data."]
+limits = ["This is deployment support for the configured target; universal root provisioning requires separate work."]
+next_action = ["Provide a generic binding and qualification flow before broader deployment."]
+evidence = [{ kind = "source", reference = "HANDOFF.md", result = "Board-specific source or public process description." }]
+
+[[area]]
+id = "all-feature-kernel"
+status = "implemented"
+components = ["XnuPrelink","ShengUfs","AppleKeyStoreState"]
+paths = ["scripts/build_pad_storage_kernel.py","scripts/build_pad_storage_payload.py","package/PadBacklightService.cpp","package/PadPlatformSleep.cpp"]
+inputs = ["Matching XNU, carrier and board-specific source plus approved local vendor inputs."]
+configuration = ["Separate the proven desktop profile from optional feature qualification."]
+procedure = ["Check assembly and prelink, then independently qualify desktop, sustained load, peripherals and rollback."]
+findings = ["The native desktop profile demonstrates storage, graphics, Wi-Fi, input and speakers; optional feature coverage varies."]
+completion = ["Gate releases on repeatable boot and rollback, data preservation and endpoint results for claimed features."]
+limits = ["One successful boot or linked driver does not establish feature completeness."]
+next_action = ["Validate the combined release candidate without enabling unqualified modes by default."]
+evidence = [{ kind = "source", reference = "scripts/build_pad_storage_kernel.py", result = "Board-specific source or public process description." }]

@@ -1,0 +1,1085 @@
+diff --git a/clang/include/clang/Basic/Attr.td b/clang/include/clang/Basic/Attr.td
+index 61ef3fb612440505967c320452b597dbbf1b17f4..406534d28b0403f98b5d108aad4c79480d1f7249 100644
+--- a/clang/include/clang/Basic/Attr.td
++++ b/clang/include/clang/Basic/Attr.td
+@@ -3836,7 +3836,8 @@ def PointerAuth : TypeAttr {
+   let Spellings = [CustomKeyword<"__ptrauth">];
+   let Args = [IntArgument<"Key">,
+               BoolArgument<"AddressDiscriminated", 1>,
+-              IntArgument<"ExtraDiscriminator", 1>];
++              IntArgument<"ExtraDiscriminator", 1>,
++              StringArgument<"Options", 1>];
+   let Documentation = [PtrAuthDocs];
+ }
+ 
+@@ -5539,3 +5540,29 @@ def Personality : InheritableAttr {
+   let Subjects = SubjectList<[Function]>;
+   let Documentation = [PersonalityDocs];
+ }
++
++def XnuUsageSemantics : InheritableAttr {
++  let Spellings = [Clang<"xnu_usage_semantics">];
++  let Args = [StringArgument<"Kind0">, StringArgument<"Kind1", 1>];
++  let Documentation = [Undocumented];
++  let AdditionalMembers = [{
++    /// The KT_GRANULE_* encoding (see clang/AST/XnuTypeSignature.h) that this
++    /// annotation forces for the annotated typedef or field.
++    unsigned getGranuleKind() const {
++      bool IsPointer = false, IsData = false;
++      for (llvm::StringRef S : {getKind0(), getKind1()}) {
++        if (S == "pointer")
++          IsPointer = true;
++        else if (S == "data")
++          IsData = true;
++      }
++      if (IsPointer && IsData)
++        return 4; // KT_GRANULE_DUAL
++      if (IsPointer)
++        return 1; // KT_GRANULE_POINTER
++      if (IsData)
++        return 2; // KT_GRANULE_DATA
++      return 0;   // KT_GRANULE_PADDING
++    }
++  }];
++}
+diff --git a/clang/include/clang/Basic/BuiltinTraits.td b/clang/include/clang/Basic/BuiltinTraits.td
+index f80234dd21e14557e0f82ce43fb8537a8747f11f..9a1b10555670256690ee465bb005fd517d0782a0 100644
+--- a/clang/include/clang/Basic/BuiltinTraits.td
++++ b/clang/include/clang/Basic/BuiltinTraits.td
+@@ -125,6 +125,18 @@ def TypeCompatible : BinaryTrait {
+   let Spelling = "__builtin_types_compatible_p";
+   let KeyFlags = [KEYNOCXX];
+ }
++def XnuTypeSignature : UnaryTrait {
++  let Spelling = "__builtin_xnu_type_signature";
++  let KeyFlags = [KEYALL];
++}
++def XnuTypeSummary : UnaryTrait {
++  let Spelling = "__builtin_xnu_type_summary";
++  let KeyFlags = [KEYALL];
++}
++def XnuTypesCompatible : BinaryTrait {
++  let Spelling = "__builtin_xnu_types_compatible";
++  let KeyFlags = [KEYALL];
++}
+ 
+ def TypeOrder : BinaryTrait {
+   let Spelling = "__builtin_type_order";
+diff --git a/clang/include/clang/Basic/DiagnosticParseKinds.td b/clang/include/clang/Basic/DiagnosticParseKinds.td
+index 4ca2ed38363c4bf5e7d52bfe81ec71501f28f863..79eb812211a47d66208572433a0dfb012e45eeeb 100644
+--- a/clang/include/clang/Basic/DiagnosticParseKinds.td
++++ b/clang/include/clang/Basic/DiagnosticParseKinds.td
+@@ -1627,7 +1627,7 @@ def warn_pragma_unroll_cuda_value_in_parens : Warning<
+   InGroup<CudaCompat>;
+ 
+ def err_ptrauth_qualifier_bad_arg_count : Error<
+-  "'__ptrauth' qualifier must take between 1 and 3 arguments">;
++  "'__ptrauth' qualifier must take between 1 and 4 arguments">;
+ 
+ def warn_cuda_attr_lambda_position : Warning<
+   "nvcc does not allow '__%0__' to appear after the parameter list in lambdas">,
+diff --git a/clang/include/clang/Basic/DiagnosticSemaKinds.td b/clang/include/clang/Basic/DiagnosticSemaKinds.td
+index a7b40a7b64c2ddbf31b466669c2386ca0a2f310c..0e245e5b0409e6a195a517123dbfc912784eb377 100644
+--- a/clang/include/clang/Basic/DiagnosticSemaKinds.td
++++ b/clang/include/clang/Basic/DiagnosticSemaKinds.td
+@@ -1096,6 +1096,10 @@ def err_ptrauth_qualifier_cast : Error<
+ def err_ptrauth_qualifier_invalid_target : Error<
+   "'__ptrauth' qualifier only applies to pointer or pointer sized integer "
+   "types; %0 is invalid">;
++def err_ptrauth_auth_null_options : Error<
++  "unsupported '__ptrauth' options '%0'; expected 'authenticates-null-values'">;
++def err_ptrauth_auth_null_target : Error<
++  "'authenticates-null-values' requires a pointer type">;
+ def err_ptrauth_qualifier_redundant: Error<
+   "type %0 is already '__ptrauth'-qualified">;
+ def err_ptrauth_arg_not_ice : Error<
+@@ -10033,6 +10037,19 @@ def warn_unused_comparison : Warning<
+ def note_inequality_comparison_to_or_assign : Note<
+   "use '|=' to turn this inequality comparison into an or-assignment">;
+ 
++// XNU kalloc type signature traits (__builtin_xnu_type_signature and friends).
++def err_xnu_type_trait_variable_array : Error<
++  "invalid application of __builtin_xnu_type_%select{signature|summary}0 to "
++  "variable array type %1">;
++def err_xnu_usage_semantics_subject : Error<
++  "%0 attribute can only be applied to a typedef or a field declaration">;
++def err_xnu_usage_semantics_record : Error<
++  "%0 attribute can only be applied to non-record types">;
++def err_xnu_usage_semantics_invalid_kind : Error<
++  "invalid type signature semantic kind %0">;
++def err_xnu_usage_semantics_repeated_kind : Error<
++  "semantics kind '%0' repeated more than once">;
++
+ def err_incomplete_type_used_in_type_trait_expr : Error<
+   "incomplete type %0 used in type trait expression">, NoSFINAE;
+ 
+diff --git a/clang/lib/AST/CMakeLists.txt b/clang/lib/AST/CMakeLists.txt
+index c703151f787729c9964963339c7406114d2a3316..ee5f3699c20cb5756bc93f1f234f560316fe0c45 100644
+--- a/clang/lib/AST/CMakeLists.txt
++++ b/clang/lib/AST/CMakeLists.txt
+@@ -137,6 +137,7 @@ add_clang_library(clangAST
+   TypePrinter.cpp
+   VTableBuilder.cpp
+   VTTBuilder.cpp
++  XnuTypeSignature.cpp
+ 
+   PRECOMPILE_HEADERS
+   [["clang/AST/pch.h"]]
+diff --git a/clang/lib/CodeGen/CGExprAgg.cpp b/clang/lib/CodeGen/CGExprAgg.cpp
+index f18978c7a936ee9dcb22ea1784c8b4351772301c..6afaef2c1b6061dd15e5b9c1ab338210e4efafd8 100644
+--- a/clang/lib/CodeGen/CGExprAgg.cpp
++++ b/clang/lib/CodeGen/CGExprAgg.cpp
+@@ -10,6 +10,7 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++#include "AuthenticatedNullPointers.h"
+ #include "CGCXXABI.h"
+ #include "CGDebugInfo.h"
+ #include "CGHLSLRuntime.h"
+@@ -1761,6 +1762,13 @@ void AggExprEmitter::EmitNullInitializationToLValue(LValue lv) {
+     return;
+ 
+   if (CGF.hasScalarEvaluationKind(type)) {
++    if (auto Q = type.getPointerAuth();
++        Q && !Q.hasKeyNone() && Q.authenticatesNullValues()) {
++      auto RawType = type.getCanonicalType().getUnqualifiedType();
++      auto *Null = CGF.CGM.EmitNullConstant(RawType);
++      CGF.EmitStoreThroughLValue(RValue::get(Null), lv, /*isInit=*/true);
++      return;
++    }
+     // For non-aggregates, we can store the appropriate null constant.
+     llvm::Value *null = CGF.CGM.EmitNullConstant(type);
+     // Note that the following is not equivalent to
+diff --git a/clang/lib/CodeGen/CGExprConstant.cpp b/clang/lib/CodeGen/CGExprConstant.cpp
+index 48e80910ce5777a16692ad34a3c540dc18d475fb..e5444f1258c63b7e4ed06fa6a878c2b925acd329 100644
+--- a/clang/lib/CodeGen/CGExprConstant.cpp
++++ b/clang/lib/CodeGen/CGExprConstant.cpp
+@@ -10,6 +10,7 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++#include "AuthenticatedNullPointers.h"
+ #include "ABIInfoImpl.h"
+ #include "CGCXXABI.h"
+ #include "CGObjCRuntime.h"
+@@ -1530,6 +1531,8 @@ public:
+ 
+   llvm::Constant *VisitImplicitValueInitExpr(const ImplicitValueInitExpr *E,
+                                              QualType T) {
++    if (containsAuthenticatedNullPointers(T, CGM.getContext()))
++      return nullptr;
+     return CGM.EmitNullConstant(T);
+   }
+ 
+@@ -2259,6 +2262,10 @@ ConstantLValueEmitter::tryEmitAbsolute(llvm::Type *destTy) {
+   // If we're producing a pointer, this is easy.
+   auto destPtrTy = cast<llvm::PointerType>(destTy);
+   if (Value.isNullPointer()) {
++    // A storage-diverse signed null needs runtime initialization. Refuse a
++    // constant rather than silently emitting unauthenticated zero.
++    if (auto Q = DestType.getPointerAuth(); Q && Q.authenticatesNullValues())
++      return nullptr;
+     // FIXME: integer offsets from non-zero null pointers.
+     return CGM.getNullPointer(destPtrTy, DestType);
+   }
+diff --git a/clang/lib/CodeGen/CGPointerAuth.cpp b/clang/lib/CodeGen/CGPointerAuth.cpp
+index 438d08b53a742cc6e980d62eb86c5c16b0b97ba2..5e1a312da5d7e02226d7c823fecb3a4d15e1064f 100644
+--- a/clang/lib/CodeGen/CGPointerAuth.cpp
++++ b/clang/lib/CodeGen/CGPointerAuth.cpp
+@@ -358,48 +358,54 @@ CodeGenFunction::emitPointerAuthResignCall(llvm::Value *Value,
+ llvm::Value *CodeGenFunction::emitPointerAuthResign(
+     llvm::Value *Value, QualType Type, const CGPointerAuthInfo &CurAuthInfo,
+     const CGPointerAuthInfo &NewAuthInfo, bool IsKnownNonNull) {
+-  // Fast path: if neither schema wants a signature, we're done.
+   if (!CurAuthInfo && !NewAuthInfo)
+     return Value;
+ 
+-  llvm::Value *Null = nullptr;
+-  // If the value is obviously null, we're done.
+-  if (auto *PointerValue = dyn_cast<llvm::PointerType>(Value->getType())) {
+-    Null = CGM.getNullPointer(PointerValue, Type);
+-  } else {
+-    assert(Value->getType()->isIntegerTy());
++  const bool AuthenticatesNull =
++      CurAuthInfo && CurAuthInfo.authenticatesNullValues();
++  const bool SignsNull = NewAuthInfo && NewAuthInfo.authenticatesNullValues();
++  llvm::Value *Null;
++  if (auto *PT = dyn_cast<llvm::PointerType>(Value->getType()))
++    Null = CGM.getNullPointer(PT, Type);
++  else
+     Null = llvm::ConstantInt::get(IntPtrTy, 0);
+-  }
+-  if (Value == Null)
+-    return Value;
+ 
+-  // If both schemas sign the same way, we're done.
++  if (Value == Null && !AuthenticatesNull)
++    return SignsNull ? EmitPointerAuthSign(NewAuthInfo, Value) : Value;
++
+   if (equalAuthPolicies(CurAuthInfo, NewAuthInfo)) {
+     const llvm::Value *CurD = CurAuthInfo.getDiscriminator();
+     const llvm::Value *NewD = NewAuthInfo.getDiscriminator();
+-    if (CurD == NewD)
+-      return Value;
+-
+-    if ((CurD == nullptr && isZeroConstant(NewD)) ||
++    if (CurD == NewD ||
++        (CurD == nullptr && isZeroConstant(NewD)) ||
+         (NewD == nullptr && isZeroConstant(CurD)))
+       return Value;
+   }
+ 
++  // Resigning must remain one intrinsic: do not expose an authenticated raw
++  // pointer between auth and sign. A source which signs null is compared with
++  // the valid signed-null token, never with unauthenticated raw zero.
++  bool MapNull = AuthenticatesNull ? (NewAuthInfo && !SignsNull) : true;
++  if (!CurAuthInfo && SignsNull)
++    MapNull = false; // Sign every raw value, including zero.
++  const bool BranchForNull =
++      MapNull && !IsKnownNonNull &&
++      (AuthenticatesNull || !llvm::isKnownNonZero(Value, CGM.getDataLayout()));
+   llvm::BasicBlock *InitBB = Builder.GetInsertBlock();
+   llvm::BasicBlock *ResignBB = nullptr, *ContBB = nullptr;
+-
+-  // Null pointers have to be mapped to null, and the ptrauth_resign
+-  // intrinsic doesn't do that.
+-  if (!IsKnownNonNull && !llvm::isKnownNonZero(Value, CGM.getDataLayout())) {
++  llvm::Value *NullResult = Null;
++  if (BranchForNull) {
++    llvm::Value *SourceNull = AuthenticatesNull
++                                 ? EmitPointerAuthSign(CurAuthInfo, Null)
++                                 : Null;
++    if (SignsNull)
++      NullResult = EmitPointerAuthSign(NewAuthInfo, Null);
+     ContBB = createBasicBlock("resign.cont");
+     ResignBB = createBasicBlock("resign.nonnull");
+-
+-    auto *IsNonNull = Builder.CreateICmpNE(Value, Null);
+-    Builder.CreateCondBr(IsNonNull, ResignBB, ContBB);
++    Builder.CreateCondBr(Builder.CreateICmpNE(Value, SourceNull), ResignBB, ContBB);
+     EmitBlock(ResignBB);
+   }
+ 
+-  // Perform the auth/sign/resign operation.
+   if (!NewAuthInfo)
+     Value = EmitPointerAuthAuth(CurAuthInfo, Value);
+   else if (!CurAuthInfo)
+@@ -407,15 +413,13 @@ llvm::Value *CodeGenFunction::emitPointerAuthResign(
+   else
+     Value = emitPointerAuthResignCall(Value, CurAuthInfo, NewAuthInfo);
+ 
+-  // Clean up with a phi if we branched before.
+   if (ContBB) {
+     EmitBlock(ContBB);
+     auto *Phi = Builder.CreatePHI(Value->getType(), 2);
+-    Phi->addIncoming(Null, InitBB);
++    Phi->addIncoming(NullResult, InitBB);
+     Phi->addIncoming(Value, ResignBB);
+     Value = Phi;
+   }
+-
+   return Value;
+ }
+ 
+diff --git a/clang/lib/CodeGen/CodeGenFunction.cpp b/clang/lib/CodeGen/CodeGenFunction.cpp
+index 7e7f9a072f7651edaf918b7912d48779cd048338..3b3c6ee62b54d8c85fbff73302eeff8ce5ae4202 100644
+--- a/clang/lib/CodeGen/CodeGenFunction.cpp
++++ b/clang/lib/CodeGen/CodeGenFunction.cpp
+@@ -10,6 +10,8 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++#include "AuthenticatedNullPointers.h"
++#include "clang/AST/RecordLayout.h"
+ #include "CodeGenFunction.h"
+ #include "CGBlocks.h"
+ #include "CGCUDARuntime.h"
+@@ -2302,8 +2304,99 @@ Address CodeGenFunction::EmitAddressOfPFPField(Address RecordPtr,
+       VoidPtrTy, PtrPtr.getAlignment());
+ }
+ 
++// Initialize the nonzero representations after the ordinary null bit-pattern
++// has been installed. Address-diverse signatures are computed at each field's
++// final address; no signed-null constant is memcpy'd between objects.
++static void initializeAuthenticatedNullPointers(CodeGenFunction &CGF,
++                                                Address Dest, QualType Ty,
++                                                bool Complete = true) {
++  ASTContext &Ctx = CGF.getContext();
++  if (!containsAuthenticatedNullPointers(Ty, Ctx))
++    return;
++  if (auto Q = Ty.getPointerAuth();
++      Q && !Q.hasKeyNone() && Q.authenticatesNullValues()) {
++    auto RawType = Ty.getCanonicalType().getUnqualifiedType();
++    auto *Null = CGF.CGM.EmitNullConstant(RawType);
++    CGF.EmitStoreThroughLValue(RValue::get(Null), CGF.MakeAddrLValue(Dest, Ty),
++                              /*isInit=*/true);
++    return;
++  }
++  if (const ArrayType *AT = Ctx.getAsArrayType(Ty)) {
++    QualType Element = AT->getElementType();
++    llvm::Value *Count;
++    if (const auto *CAT = dyn_cast<ConstantArrayType>(AT)) {
++      if (CAT->getSize().isZero()) return;
++      Count = llvm::ConstantInt::get(CGF.SizeTy, CAT->getSize().getZExtValue());
++    } else if (const auto *VAT = dyn_cast<VariableArrayType>(AT)) {
++      auto Size = CGF.getVLASize(VAT);
++      Count = Size.NumElts;
++      Element = Size.Type;
++    } else {
++      return;
++    }
++    auto *Entry = CGF.Builder.GetInsertBlock();
++    auto *Loop = CGF.createBasicBlock("authnull.init.loop");
++    auto *Done = CGF.createBasicBlock("authnull.init.done");
++    auto *Zero = llvm::ConstantInt::get(CGF.SizeTy, 0);
++    CGF.Builder.CreateCondBr(CGF.Builder.CreateICmpEQ(Count, Zero), Done, Loop);
++    CGF.EmitBlock(Loop);
++    auto *Index = CGF.Builder.CreatePHI(CGF.SizeTy, 2, "authnull.index");
++    Index->addIncoming(Zero, Entry);
++    llvm::Type *ElementIR = CGF.ConvertTypeForMem(Element);
++    llvm::Value *Pointer = CGF.Builder.CreateInBoundsGEP(
++        ElementIR, Dest.emitRawPointer(CGF), Index);
++    Address ElementDest(Pointer, ElementIR,
++                        Dest.getAlignment().alignmentOfArrayElement(
++                            Ctx.getTypeSizeInChars(Element)));
++    initializeAuthenticatedNullPointers(CGF, ElementDest, Element);
++    auto *Latch = CGF.Builder.GetInsertBlock();
++    auto *Next = CGF.Builder.CreateNUWAdd(
++        Index, llvm::ConstantInt::get(CGF.SizeTy, 1));
++    CGF.Builder.CreateCondBr(CGF.Builder.CreateICmpEQ(Next, Count), Done, Loop);
++    Index->addIncoming(Next, Latch);
++    CGF.EmitBlock(Done);
++    return;
++  }
++  const auto *RD = Ty->getAsRecordDecl();
++  if (!RD) return;
++  const ASTRecordLayout &Layout = Ctx.getASTRecordLayout(RD);
++  Address Bytes = Dest.withElementType(CGF.Int8Ty);
++  if (const auto *CXX = dyn_cast<CXXRecordDecl>(RD)) {
++    for (const auto &Base : CXX->bases()) {
++      if (Base.isVirtual()) continue;
++      auto Offset = Layout.getBaseClassOffset(Base.getType()->getAsCXXRecordDecl());
++      Address BaseDest = CGF.Builder.CreateConstInBoundsByteGEP(Bytes, Offset);
++      initializeAuthenticatedNullPointers(CGF, BaseDest, Base.getType(), false);
++    }
++    if (Complete) {
++      for (const auto &Base : CXX->vbases()) {
++        auto Offset = Layout.getVBaseClassOffset(Base.getType()->getAsCXXRecordDecl());
++        Address BaseDest = CGF.Builder.CreateConstInBoundsByteGEP(Bytes, Offset);
++        initializeAuthenticatedNullPointers(CGF, BaseDest, Base.getType(), false);
++      }
++    }
++  }
++  unsigned Index = 0;
++  for (const FieldDecl *Field : RD->fields()) {
++    uint64_t Bits = Layout.getFieldOffset(Index++);
++    if (Field->isUnnamedBitField()) continue;
++    if (!Field->isBitField() && containsAuthenticatedNullPointers(Field->getType(), Ctx)) {
++      Address FieldDest = CGF.Builder.CreateConstInBoundsByteGEP(
++          Bytes, Ctx.toCharUnitsFromBits(Bits));
++      FieldDest = FieldDest.withElementType(CGF.ConvertTypeForMem(Field->getType()));
++      initializeAuthenticatedNullPointers(CGF, FieldDest, Field->getType());
++    }
++    if (RD->isUnion()) break; // Default initialization selects the first member.
++  }
++}
++
+ void
+ CodeGenFunction::EmitNullInitialization(Address DestPtr, QualType Ty) {
++  Address OriginalDest = DestPtr;
++  QualType OriginalType = Ty;
++  auto InitializeSignedNulls = llvm::scope_exit([&] {
++    initializeAuthenticatedNullPointers(*this, OriginalDest, OriginalType);
++  });
+   // Ignore empty classes in C++.
+   if (getLangOpts().CPlusPlus)
+     if (const auto *RD = Ty->getAsCXXRecordDecl(); RD && RD->isEmpty())
+diff --git a/clang/lib/CodeGen/CodeGenModule.cpp b/clang/lib/CodeGen/CodeGenModule.cpp
+index b7bd5744bcb09c0685b1ee783e4993e67ad51946..d1124c6d6065ceb4f50082dfa67abaafcd17ffd1 100644
+--- a/clang/lib/CodeGen/CodeGenModule.cpp
++++ b/clang/lib/CodeGen/CodeGenModule.cpp
+@@ -10,6 +10,7 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++#include "AuthenticatedNullPointers.h"
+ #include "CodeGenModule.h"
+ #include "ABIInfo.h"
+ #include "CGBlocks.h"
+@@ -6460,6 +6461,11 @@ const ABIInfo &CodeGenModule::getABIInfo() {
+ /// Pass IsTentative as true if you want to create a tentative definition.
+ void CodeGenModule::EmitGlobalVarDefinition(const VarDecl *D,
+                                             bool IsTentative) {
++  if (containsAuthenticatedNullPointers(D->getType(), Context)) {
++    ErrorUnsupported(D, "static storage of authenticated-null pointers");
++    return;
++  }
++
+   // OpenCL global variables of sampler type are translated to function calls,
+   // therefore no need to be translated.
+   QualType ASTTy = D->getType();
+diff --git a/clang/lib/CodeGen/CodeGenTypes.cpp b/clang/lib/CodeGen/CodeGenTypes.cpp
+index 99ead1295bc5848472896ee0cdc90fc04f405653..00a0b5a72e33df763dc381ca08278d1b1aa6b73d 100644
+--- a/clang/lib/CodeGen/CodeGenTypes.cpp
++++ b/clang/lib/CodeGen/CodeGenTypes.cpp
+@@ -10,6 +10,7 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++#include "AuthenticatedNullPointers.h"
+ #include "CodeGenTypes.h"
+ #include "CGCXXABI.h"
+ #include "CGCall.h"
+@@ -873,6 +874,10 @@ bool CodeGenTypes::isPointerZeroInitializable(QualType T) {
+ }
+ 
+ bool CodeGenTypes::isZeroInitializable(QualType T) {
++  QualType Element = Context.getBaseElementType(T).getCanonicalType();
++  if (auto Q = Element.getPointerAuth();
++      Q && !Q.hasKeyNone() && Q.authenticatesNullValues())
++    return false;
+   if (T->getAs<PointerType>() || T->isNullPtrType())
+     return Context.getTargetNullPointerValue(T) == 0;
+ 
+diff --git a/clang/lib/Parse/ParseDecl.cpp b/clang/lib/Parse/ParseDecl.cpp
+index 1d3789a10d9deb1fb9c42af0e2c09fdd779b9d9d..0eed50d0833dc273393ee484b5cd6c16282e7298 100644
+--- a/clang/lib/Parse/ParseDecl.cpp
++++ b/clang/lib/Parse/ParseDecl.cpp
+@@ -3200,7 +3200,7 @@ void Parser::ParsePtrauthQualifier(ParsedAttributes &Attrs) {
+   T.consumeClose();
+   SourceLocation EndLoc = T.getCloseLocation();
+ 
+-  if (ArgExprs.empty() || ArgExprs.size() > 3) {
++  if (ArgExprs.empty() || ArgExprs.size() > 4) {
+     Diag(KwLoc, diag::err_ptrauth_qualifier_bad_arg_count);
+     return;
+   }
+diff --git a/clang/lib/Parse/ParseExprCXX.cpp b/clang/lib/Parse/ParseExprCXX.cpp
+index 860c069e18fcaf7102da170d4058ec3eb1fe0624..702a03f43458cb273dd7ff81551d8359ecbebb4c 100644
+--- a/clang/lib/Parse/ParseExprCXX.cpp
++++ b/clang/lib/Parse/ParseExprCXX.cpp
+@@ -3550,6 +3550,12 @@ ExprResult Parser::ParseTypeTrait() {
+ 
+     // Add this type to the list of arguments.
+     Args.push_back(Ty.get());
++
++    // The unary XNU type traits reject a second argument while parsing, the
++    // way sizeof does, rather than with an arity diagnostic.
++    TypeTrait Trait = TypeTraitFromTokKind(Kind);
++    if (Trait == UTT_XnuTypeSignature || Trait == UTT_XnuTypeSummary)
++      break;
+   } while (TryConsumeToken(tok::comma));
+ 
+   if (Parens.consumeClose())
+diff --git a/clang/lib/Sema/SemaDeclAttr.cpp b/clang/lib/Sema/SemaDeclAttr.cpp
+index eb4a8c2ab9ae01c08ddf0e38fac540fb46e6ca47..d7c50b8fa954bf039182890804ed92fc7bbeb956 100644
+--- a/clang/lib/Sema/SemaDeclAttr.cpp
++++ b/clang/lib/Sema/SemaDeclAttr.cpp
+@@ -7559,6 +7559,60 @@ static void handlePersonalityAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
+       << AL.getAttrName();
+ }
+ 
++static void handleXnuUsageSemanticsAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
++  // The annotation describes the granule class of a scalar leaf type, so it is
++  // only meaningful on a typedef or on a field, and never on a record type.
++  if (isa<TagDecl>(D)) {
++    S.Diag(AL.getLoc(), diag::err_xnu_usage_semantics_record) << AL;
++    return;
++  }
++
++  QualType T;
++  if (const auto *TD = dyn_cast<TypedefNameDecl>(D))
++    T = TD->getUnderlyingType();
++  else if (const auto *FD = dyn_cast<FieldDecl>(D))
++    T = FD->getType();
++  else {
++    S.Diag(AL.getLoc(), diag::err_xnu_usage_semantics_subject) << AL;
++    return;
++  }
++
++  QualType Elem = T;
++  while (const ArrayType *AT = S.Context.getAsArrayType(Elem))
++    Elem = AT->getElementType();
++  if (Elem->isRecordType()) {
++    S.Diag(AL.getLoc(), diag::err_xnu_usage_semantics_record) << AL;
++    return;
++  }
++
++  StringRef Kinds[2];
++  bool SeenPointer = false, SeenData = false;
++  for (unsigned I = 0, N = std::min(AL.getNumArgs(), 2u); I != N; ++I) {
++    StringRef Kind;
++    if (!S.checkStringLiteralArgumentAttr(AL, I, Kind))
++      return;
++
++    bool *Seen;
++    if (Kind == "pointer")
++      Seen = &SeenPointer;
++    else if (Kind == "data")
++      Seen = &SeenData;
++    else {
++      S.Diag(AL.getLoc(), diag::err_xnu_usage_semantics_invalid_kind) << Kind;
++      return;
++    }
++    if (*Seen) {
++      S.Diag(AL.getLoc(), diag::err_xnu_usage_semantics_repeated_kind) << Kind;
++      return;
++    }
++    *Seen = true;
++    Kinds[I] = Kind;
++  }
++
++  D->addAttr(::new (S.Context)
++                 XnuUsageSemanticsAttr(S.Context, AL, Kinds[0], Kinds[1]));
++}
++
+ /// ProcessDeclAttribute - Apply the specific attribute to the specified decl if
+ /// the attribute applies to decls.  If the attribute is a type attribute, just
+ /// silently ignore it if a GNU attribute.
+@@ -7765,6 +7819,9 @@ ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
+   case ParsedAttr::AT_Aligned:
+     handleAlignedAttr(S, D, AL);
+     break;
++  case ParsedAttr::AT_XnuUsageSemantics:
++    handleXnuUsageSemanticsAttr(S, D, AL);
++    break;
+   case ParsedAttr::AT_AlignValue:
+     handleAlignValueAttr(S, D, AL);
+     break;
+diff --git a/clang/lib/Sema/SemaType.cpp b/clang/lib/Sema/SemaType.cpp
+index 9de4f12aabf684532a14e0eef9fa1e0b70961c56..e41355d92ad9200b8c69d2c3861a7449a3588606 100644
+--- a/clang/lib/Sema/SemaType.cpp
++++ b/clang/lib/Sema/SemaType.cpp
+@@ -8659,14 +8659,34 @@ static void HandleNeonVectorTypeAttr(QualType &CurType, const ParsedAttr &Attr,
+ static void HandlePtrAuthQualifier(ASTContext &Ctx, QualType &T,
+                                    const ParsedAttr &Attr, Sema &S) {
+ 
+-  assert((Attr.getNumArgs() > 0 && Attr.getNumArgs() <= 3) &&
+-         "__ptrauth qualifier takes between 1 and 3 arguments");
++  assert((Attr.getNumArgs() > 0 && Attr.getNumArgs() <= 4) &&
++         "__ptrauth qualifier takes between 1 and 4 arguments");
+   Expr *KeyArg = Attr.getArgAsExpr(0);
+   Expr *IsAddressDiscriminatedArg =
+       Attr.getNumArgs() >= 2 ? Attr.getArgAsExpr(1) : nullptr;
+   Expr *ExtraDiscriminatorArg =
+       Attr.getNumArgs() >= 3 ? Attr.getArgAsExpr(2) : nullptr;
+ 
++  bool AuthenticatesNullValues = false;
++  if (Attr.getNumArgs() == 4) {
++    StringRef Options;
++    if (!S.checkStringLiteralArgumentAttr(Attr, 3, Options)) {
++      Attr.setInvalid();
++      return;
++    }
++    if (Options.trim() != "authenticates-null-values") {
++      S.Diag(Attr.getLoc(), diag::err_ptrauth_auth_null_options) << Options;
++      Attr.setInvalid();
++      return;
++    }
++    if (!T->isPointerType() && !T->isDependentType()) {
++      S.Diag(Attr.getLoc(), diag::err_ptrauth_auth_null_target);
++      Attr.setInvalid();
++      return;
++    }
++    AuthenticatesNullValues = true;
++  }
++
+   unsigned Key;
+   if (S.checkConstantPointerAuthKey(KeyArg, Key)) {
+     Attr.setInvalid();
+@@ -8710,7 +8730,7 @@ static void HandlePtrAuthQualifier(ASTContext &Ctx, QualType &T,
+   PointerAuthQualifier Qual = PointerAuthQualifier::Create(
+       Key, IsAddressDiscriminated, ExtraDiscriminator,
+       PointerAuthenticationMode::SignAndAuth, /*IsIsaPointer=*/false,
+-      /*AuthenticatesNullValues=*/false);
++      AuthenticatesNullValues);
+   T = S.Context.getPointerAuthType(T, Qual);
+ }
+ 
+diff --git a/clang/lib/Sema/SemaTypeTraits.cpp b/clang/lib/Sema/SemaTypeTraits.cpp
+index cb30ff9fd02da9cd2bd81e5b8b15648d8a0af4ac..d52fc4711197a42c636bcd71089bbb5c30dfa130 100644
+--- a/clang/lib/Sema/SemaTypeTraits.cpp
++++ b/clang/lib/Sema/SemaTypeTraits.cpp
+@@ -15,6 +15,7 @@
+ #include "clang/AST/Mangle.h"
+ #include "clang/AST/TemplateBase.h"
+ #include "clang/AST/Type.h"
++#include "clang/AST/XnuTypeSignature.h"
+ #include "clang/Basic/BuiltinTraits.h"
+ #include "clang/Basic/DiagnosticIDs.h"
+ #include "clang/Basic/DiagnosticParse.h"
+@@ -1525,12 +1526,141 @@ static TypeTraitReturnType GetReturnType(TypeTrait Kind) {
+   return TypeTraitReturnType::Bool;
+ }
+ 
++//===----------------------------------------------------------------------===//
++// XNU kalloc type signature traits.
++//
++// __builtin_xnu_type_signature(T)  -> const char *  (a string literal)
++// __builtin_xnu_type_summary(T)    -> unsigned long
++// __builtin_xnu_types_compatible(A, B) -> bool / int
++//
++// These fold to literals in Sema, so neither ExprConstant nor CodeGen needs to
++// know about them; the signature is an ordinary string literal, which gives
++// the pointer identity for equal signatures that XNU relies on.
++//===----------------------------------------------------------------------===//
++
++/// Diagnose an operand that cannot have a granule signature.  Returns true if
++/// a diagnostic was emitted.
++static bool CheckXnuTypeTraitOperand(Sema &S, TypeTrait Kind,
++                                     SourceLocation KWLoc,
++                                     const TypeSourceInfo *TSI) {
++  QualType T = TSI->getType();
++  // Apple points these diagnostics at the trait keyword, not at the operand.
++  SourceLocation Loc = KWLoc;
++
++  bool IsSummary = Kind == UTT_XnuTypeSummary;
++  StringRef Name = IsSummary ? "__builtin_xnu_type_summary"
++                             : "__builtin_xnu_type_signature";
++
++  if (T->isVariablyModifiedType()) {
++    S.Diag(Loc, diag::err_xnu_type_trait_variable_array) << IsSummary << T;
++    return true;
++  }
++
++  if (S.RequireCompleteType(
++          Loc, T, diag::err_sizeof_alignof_incomplete_or_sizeless_type, Name,
++          /*Sizeless=*/0))
++    return true;
++
++  if (T->isFunctionType()) {
++    S.Diag(Loc, diag::err_sizeof_alignof_function_type) << Name;
++    return true;
++  }
++
++  return false;
++}
++
++static ExprResult BuildXnuUnaryTypeTrait(Sema &S, TypeTrait Kind,
++                                         SourceLocation KWLoc,
++                                         ArrayRef<TypeSourceInfo *> Args,
++                                         SourceLocation RParenLoc) {
++  ASTContext &Ctx = S.Context;
++  QualType T = Args[0]->getType();
++  bool Dependent = T->isDependentType();
++
++  if (!Dependent && CheckXnuTypeTraitOperand(S, Kind, KWLoc, Args[0]))
++    return ExprError();
++
++  if (Kind == UTT_XnuTypeSummary) {
++    APValue Value;
++    if (!Dependent) {
++      unsigned Width = Ctx.getIntWidth(Ctx.UnsignedLongTy);
++      Value = APValue(llvm::APSInt(
++          llvm::APInt(Width, getXnuTypeSummary(Ctx, T)), /*isUnsigned=*/true));
++    }
++    return TypeTraitExpr::Create(Ctx, Ctx.UnsignedLongTy, KWLoc, Kind, Args,
++                                 RParenLoc, Value);
++  }
++
++  QualType StrPtrTy = Ctx.getPointerType(Ctx.CharTy.withConst());
++
++  if (Dependent) {
++    // Defer to instantiation, exactly like the standard type traits: the
++    // TypeTraitExpr is value dependent while its operand is, and
++    // TreeTransform::TransformTypeTraitExpr re-enters BuildTypeTrait with the
++    // substituted type, which then folds to the string literal below.  XNU
++    // needs this: IOOverrideTypedOperators() and the SMR macros apply the
++    // trait to a template parameter inside the constant initialiser of a
++    // kalloc_type view.
++    return TypeTraitExpr::Create(Ctx, StrPtrTy, KWLoc, Kind, Args, RParenLoc,
++                                 APValue());
++  }
++
++  SmallString<64> Sig;
++  getXnuTypeSignature(Ctx, T, Sig);
++
++  QualType ElemTy = Ctx.CharTy.withConst();
++  llvm::APInt Len(Ctx.getTypeSize(Ctx.getSizeType()), Sig.size() + 1);
++  QualType ArrTy = Ctx.getConstantArrayType(ElemTy, Len, /*SizeExpr=*/nullptr,
++                                            ArraySizeModifier::Normal,
++                                            /*IndexTypeQuals=*/0);
++  StringLiteral *SL = StringLiteral::Create(
++      Ctx, Sig, StringLiteralKind::Ordinary, /*Pascal=*/false, ArrTy, KWLoc);
++  return ImplicitCastExpr::Create(Ctx, StrPtrTy, CK_ArrayToPointerDecay, SL,
++                                  /*BasePath=*/nullptr, VK_PRValue,
++                                  FPOptionsOverride());
++}
++
++/// __builtin_xnu_types_compatible(A, B): true when A and B have the same
++/// granule signature.  void is only compatible with itself, and short circuits
++/// before the completeness check so that the wildcard idiom in XNU's
++/// KALLOC_TYPE_IS_COMPATIBLE_PTR works.
++static bool EvaluateXnuTypesCompatible(Sema &S, const TypeSourceInfo *Lhs,
++                                       const TypeSourceInfo *Rhs,
++                                       SourceLocation KeyLoc) {
++  QualType LhsT = Lhs->getType();
++  QualType RhsT = Rhs->getType();
++
++  if (S.Context.hasSameUnqualifiedType(LhsT, RhsT))
++    return true;
++
++  if (LhsT->isVoidType() || RhsT->isVoidType() || LhsT->isFunctionType() ||
++      RhsT->isFunctionType() || LhsT->isVariablyModifiedType() ||
++      RhsT->isVariablyModifiedType())
++    return false;
++
++  // Apple reports this at the closing parenthesis.
++  if (S.RequireCompleteType(KeyLoc, LhsT,
++                            diag::err_incomplete_type_used_in_type_trait_expr))
++    return false;
++  if (S.RequireCompleteType(KeyLoc, RhsT,
++                            diag::err_incomplete_type_used_in_type_trait_expr))
++    return false;
++
++  SmallString<64> LhsSig, RhsSig;
++  getXnuTypeSignature(S.Context, LhsT, LhsSig);
++  getXnuTypeSignature(S.Context, RhsT, RhsSig);
++  return LhsSig == RhsSig;
++}
++
+ ExprResult Sema::BuildTypeTrait(TypeTrait Kind, SourceLocation KWLoc,
+                                 ArrayRef<TypeSourceInfo *> Args,
+                                 SourceLocation RParenLoc) {
+   if (!CheckTypeTraitArity(getTypeTraitArity(Kind), KWLoc, Args.size()))
+     return ExprError();
+ 
++  if (Kind == UTT_XnuTypeSignature || Kind == UTT_XnuTypeSummary)
++    return BuildXnuUnaryTypeTrait(*this, Kind, KWLoc, Args, RParenLoc);
++
+   if (Kind <= UTT_Last && !CheckUnaryTypeTraitTypeCompleteness(
+                               *this, Kind, KWLoc, Args[0]->getType()))
+     return ExprError();
+@@ -1675,6 +1805,8 @@ static bool EvaluateBinaryTypeTrait(Sema &Self, TypeTrait BTT,
+     return cast<CXXRecordDecl>(DerivedRecord->getDecl())
+         ->isVirtuallyDerivedFrom(cast<CXXRecordDecl>(BaseRecord->getDecl()));
+   }
++  case BTT_XnuTypesCompatible:
++    return EvaluateXnuTypesCompatible(Self, Lhs, Rhs, KeyLoc);
+   case BTT_IsSame:
+     return Self.Context.hasSameType(LhsT, RhsT);
+   case BTT_TypeCompatible: {
+diff --git a/clang/include/clang/AST/XnuTypeSignature.h b/clang/include/clang/AST/XnuTypeSignature.h
+new file mode 100644
+index 00000000..e0a3c85c
+--- /dev/null
++++ b/clang/include/clang/AST/XnuTypeSignature.h
+@@ -0,0 +1,58 @@
++//===--- XnuTypeSignature.h - XNU kalloc type signatures --------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++///
++/// \file
++/// Implements the granule classification used by XNU's signature based
++/// kalloc type segregation, as exposed by __builtin_xnu_type_signature,
++/// __builtin_xnu_type_summary and __builtin_xnu_types_compatible.
++///
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_CLANG_AST_XNUTYPESIGNATURE_H
++#define LLVM_CLANG_AST_XNUTYPESIGNATURE_H
++
++#include "clang/AST/Type.h"
++#include "llvm/ADT/SmallVector.h"
++#include <cstdint>
++
++namespace clang {
++class ASTContext;
++
++/// The KT_GRANULE_* encodings from XNU's osfmk/kern/kalloc.h.  A granule's
++/// encoding is the bitwise OR of the encodings of every leaf overlapping it.
++enum XnuGranuleKind : unsigned {
++  XNU_GRANULE_PADDING = 0,
++  XNU_GRANULE_POINTER = 1,
++  XNU_GRANULE_DATA = 2,
++  XNU_GRANULE_DUAL = 4,
++  XNU_GRANULE_PAC = 8,
++};
++
++/// Compute the per-granule (8 byte) encoding sequence of \p T.
++///
++/// \p Granules is resized to ceil(sizeof(T) / 8) and filled in, except that a
++/// type which contains no scalar leaf at all (an empty record, a record whose
++/// only members are empty records or zero-length arrays, ...) produces an
++/// empty sequence regardless of its size.
++///
++/// \p T must be a complete, non variably-modified type.
++void computeXnuTypeGranules(const ASTContext &Ctx, QualType T,
++                            llvm::SmallVectorImpl<uint8_t> &Granules);
++
++/// Render the granule sequence of \p T as lowercase hexadecimal digits; this
++/// is the value of __builtin_xnu_type_signature(T).
++void getXnuTypeSignature(const ASTContext &Ctx, QualType T,
++                         llvm::SmallVectorImpl<char> &Out);
++
++/// Compute __builtin_xnu_type_summary(T): the OR over all granules g of
++/// (1 << g), i.e. KT_SUMMARY_GRANULE_TO_IDX applied to every granule.
++uint64_t getXnuTypeSummary(const ASTContext &Ctx, QualType T);
++
++} // namespace clang
++
++#endif // LLVM_CLANG_AST_XNUTYPESIGNATURE_H
+diff --git a/clang/lib/AST/XnuTypeSignature.cpp b/clang/lib/AST/XnuTypeSignature.cpp
+new file mode 100644
+index 00000000..6e0ad52f
+--- /dev/null
++++ b/clang/lib/AST/XnuTypeSignature.cpp
+@@ -0,0 +1,222 @@
++//===--- XnuTypeSignature.cpp - XNU kalloc type signatures ----------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "clang/AST/XnuTypeSignature.h"
++#include "clang/AST/ASTContext.h"
++#include "clang/AST/Attr.h"
++#include "clang/AST/Decl.h"
++#include "clang/AST/DeclCXX.h"
++#include "clang/AST/RecordLayout.h"
++#include "clang/Basic/TargetInfo.h"
++#include "llvm/Support/SaveAndRestore.h"
++
++using namespace clang;
++
++namespace {
++
++/// Sentinel meaning "no xnu_usage_semantics annotation".
++static constexpr unsigned NoKind = ~0u;
++
++static unsigned getAnnotatedKind(const Decl *D) {
++  if (const auto *A = D->getAttr<XnuUsageSemanticsAttr>())
++    return A->getGranuleKind();
++  return NoKind;
++}
++
++class XnuGranuleComputer {
++  const ASTContext &Ctx;
++  llvm::SmallVectorImpl<uint8_t> &G;
++  /// Whether any scalar leaf (including a bit-field of any width) was reached.
++  bool SawLeaf = false;
++  /// Set while walking the elements of an array.  Apple stops honouring field
++  /// level xnu_usage_semantics annotations below an array, though typedef
++  /// level annotations and __ptrauth still apply:
++  ///   struct M { uintptr_t v __kernel_data_semantics; };  -> "2"
++  ///   struct { struct M a;    }                           -> "2"
++  ///   struct { struct M a[2]; }                           -> "11"   (!)
++  /// XNU depends on this: the opaque lck_mtx_t / lck_spin_t / lck_rw_t are
++  /// exactly of that shape, and arrays of them sit inside kalloc'd types.
++  bool IgnoreFieldAttrs = false;
++
++public:
++  XnuGranuleComputer(const ASTContext &Ctx, llvm::SmallVectorImpl<uint8_t> &G)
++      : Ctx(Ctx), G(G) {}
++
++  bool sawLeaf() const { return SawLeaf; }
++
++  /// OR \p Kind into every granule overlapping [BitOff, BitOff + BitWidth).
++  void mark(uint64_t BitOff, uint64_t BitWidth, unsigned Kind) {
++    // Reaching a leaf at all is what makes a record non-empty, even when the
++    // leaf is a zero-width bit-field that covers no granule.
++    SawLeaf = true;
++    if (BitWidth == 0 || G.empty())
++      return;
++    uint64_t First = BitOff / 64;
++    if (First >= G.size())
++      return;
++    uint64_t Last = (BitOff + BitWidth - 1) / 64;
++    if (Last >= G.size())
++      Last = G.size() - 1;
++    for (uint64_t I = First; I <= Last; ++I)
++      G[I] |= static_cast<uint8_t>(Kind);
++  }
++
++  /// Classify a scalar leaf.
++  ///
++  /// Deliberate sugar quirks, both matching Apple's implementation:
++  ///  * xnu_usage_semantics is only honoured when it sits on the immediate
++  ///    typedef of the leaf type, so it survives exactly one typedef level.
++  ///  * __ptrauth is read off the *local* qualifiers, so it is lost through
++  ///    any typedef or __typeof__.
++  unsigned classify(QualType T) const {
++    if (const auto *TT = T->getAs<TypedefType>()) {
++      unsigned K = getAnnotatedKind(TT->getDecl());
++      if (K != NoKind)
++        return K;
++    }
++
++    if (T.getLocalQualifiers().getPointerAuth())
++      return XNU_GRANULE_PAC;
++
++    // _Atomic(void *) is still a pointer.
++    QualType V = T;
++    if (const auto *AT = V->getAs<AtomicType>())
++      V = AT->getValueType();
++
++    if (V->isPointerType() || V->isReferenceType() || V->isBlockPointerType() ||
++        V->isObjCObjectPointerType() || V->isNullPtrType())
++      return XNU_GRANULE_POINTER;
++
++    // Everything else, including member pointers, is data.
++    return XNU_GRANULE_DATA;
++  }
++
++  void visitType(QualType T, uint64_t BitOff) {
++    if (const ConstantArrayType *CAT = Ctx.getAsConstantArrayType(T)) {
++      uint64_t N = CAT->getSize().getZExtValue();
++      if (N == 0)
++        return;
++      QualType ET = CAT->getElementType();
++      uint64_t ESize = Ctx.getTypeSize(ET);
++      if (!ET->isRecordType() && !ET->isArrayType()) {
++        // Elements of an array are contiguous, so a scalar element type can be
++        // handled in one go; this keeps huge arrays cheap.
++        mark(BitOff, N * ESize, classify(ET));
++        return;
++      }
++      llvm::SaveAndRestore<bool> Save(IgnoreFieldAttrs, true);
++      for (uint64_t I = 0; I != N; ++I)
++        visitType(ET, BitOff + I * ESize);
++      return;
++    }
++
++    if (const RecordType *RT = T->getAs<RecordType>()) {
++      visitRecord(RT->getDecl(), BitOff, /*MostDerived=*/true);
++      return;
++    }
++
++    mark(BitOff, Ctx.getTypeSize(T), classify(T));
++  }
++
++  void visitRecord(const RecordDecl *RD, uint64_t BitOff, bool MostDerived) {
++    RD = RD->getDefinition();
++    if (!RD)
++      return;
++
++    const ASTRecordLayout &L = Ctx.getASTRecordLayout(RD);
++
++    if (const auto *CXXRD = dyn_cast<CXXRecordDecl>(RD)) {
++      // A vtable pointer introduced by this class is an ordinary pointer.
++      if (L.hasOwnVFPtr())
++        mark(BitOff, Ctx.getTargetInfo().getPointerWidth(LangAS::Default),
++             XNU_GRANULE_POINTER);
++
++      for (const CXXBaseSpecifier &B : CXXRD->bases()) {
++        if (B.isVirtual())
++          continue;
++        if (const CXXRecordDecl *BD = B.getType()->getAsCXXRecordDecl())
++          visitRecord(BD, BitOff + Ctx.toBits(L.getBaseClassOffset(BD)),
++                      /*MostDerived=*/false);
++      }
++
++      // Virtual bases only exist once, in the most derived object.
++      if (MostDerived) {
++        for (const CXXBaseSpecifier &B : CXXRD->vbases()) {
++          if (const CXXRecordDecl *BD = B.getType()->getAsCXXRecordDecl())
++            visitRecord(BD, BitOff + Ctx.toBits(L.getVBaseClassOffset(BD)),
++                        /*MostDerived=*/false);
++        }
++      }
++    }
++
++    for (const FieldDecl *FD : RD->fields()) {
++      // Flexible array members are silently ignored.
++      if (FD->getType()->isIncompleteArrayType())
++        continue;
++      if (FD->getType()->isVariablyModifiedType())
++        continue;
++
++      uint64_t Off = BitOff + L.getFieldOffset(FD->getFieldIndex());
++      unsigned K = IgnoreFieldAttrs ? NoKind : getAnnotatedKind(FD);
++
++      if (FD->isBitField()) {
++        if (K == NoKind)
++          K = classify(FD->getType());
++        mark(Off, FD->getBitWidthValue(), K);
++        continue;
++      }
++
++      if (K != NoKind) {
++        mark(Off, Ctx.getTypeSize(FD->getType()), K);
++        continue;
++      }
++
++      visitType(FD->getType(), Off);
++    }
++  }
++};
++
++} // namespace
++
++void clang::computeXnuTypeGranules(const ASTContext &Ctx, QualType T,
++                                   llvm::SmallVectorImpl<uint8_t> &Granules) {
++  Granules.clear();
++  if (T.isNull() || T->isIncompleteType() || T->isVariablyModifiedType() ||
++      T->isFunctionType())
++    return;
++
++  uint64_t Bytes = Ctx.getTypeSizeInChars(T).getQuantity();
++  Granules.assign((Bytes + 7) / 8, 0);
++
++  XnuGranuleComputer C(Ctx, Granules);
++  C.visitType(T, 0);
++
++  // A type with no scalar leaf at all has an empty signature, whatever its
++  // size: struct {}, struct { Empty e; }, struct { int a[0]; } ...
++  if (!C.sawLeaf())
++    Granules.clear();
++}
++
++void clang::getXnuTypeSignature(const ASTContext &Ctx, QualType T,
++                                llvm::SmallVectorImpl<char> &Out) {
++  llvm::SmallVector<uint8_t, 32> Granules;
++  computeXnuTypeGranules(Ctx, T, Granules);
++  Out.clear();
++  Out.reserve(Granules.size());
++  for (uint8_t G : Granules)
++    Out.push_back("0123456789abcdef"[G & 0xf]);
++}
++
++uint64_t clang::getXnuTypeSummary(const ASTContext &Ctx, QualType T) {
++  llvm::SmallVector<uint8_t, 32> Granules;
++  computeXnuTypeGranules(Ctx, T, Granules);
++  uint64_t Summary = 0;
++  for (uint8_t G : Granules)
++    Summary |= uint64_t(1) << (G & 0xf);
++  return Summary;
++}
+diff --git a/clang/lib/CodeGen/AuthenticatedNullPointers.h b/clang/lib/CodeGen/AuthenticatedNullPointers.h
+new file mode 100644
+index 00000000..73b8058a
+--- /dev/null
++++ b/clang/lib/CodeGen/AuthenticatedNullPointers.h
+@@ -0,0 +1,25 @@
++//===--- AuthenticatedNullPointers.h -----------------------------*- C++ -*-===//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#ifndef LLVM_CLANG_CODEGEN_AUTHENTICATEDNULLPOINTERS_H
++#define LLVM_CLANG_CODEGEN_AUTHENTICATEDNULLPOINTERS_H
++#include "clang/AST/ASTContext.h"
++#include "clang/AST/DeclCXX.h"
++namespace clang::CodeGen {
++inline bool containsAuthenticatedNullPointers(QualType T, ASTContext &Ctx) {
++  T = T.getCanonicalType();
++  if (auto Q = T.getPointerAuth(); Q && !Q.hasKeyNone() && Q.authenticatesNullValues())
++    return true;
++  if (const auto *A = Ctx.getAsArrayType(T))
++    return containsAuthenticatedNullPointers(A->getElementType(), Ctx);
++  if (const auto *R = T->getAsRecordDecl()) {
++    if (const auto *C = dyn_cast<CXXRecordDecl>(R))
++      for (const auto &B : C->bases())
++        if (containsAuthenticatedNullPointers(B.getType(), Ctx)) return true;
++    for (const auto *F : R->fields())
++      if (containsAuthenticatedNullPointers(F->getType(), Ctx)) return true;
++  }
++  return false;
++}
++}
++#endif

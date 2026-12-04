@@ -1,0 +1,27 @@
+OPD2404 arm64e IOWorkLoop fix: keep IOInterruptEventSource and AppleUSBRequestCompleter active on eventChain.
+
+Under arm64e type-discriminated member function pointers
+(__has_feature(ptrauth_member_function_pointer_type_discrimination)),
+OSMetaClassBase::_ptmf2ptf() returns the shared virtual dispatch thunk for
+&IOEventSource::checkForWork regardless of the receiver object.
+IOWorkLoop::eventSourcePerformsWork() therefore compares two identical thunk
+pointers and misclassifies every IOEventSource subclass without kActive onto
+passiveEventChain, where runEventSources() never invokes checkForWork().
+
+Scope this board patch strictly to IOInterruptEventSource (including
+IOFilterInterruptEventSource and AppleUSBHostPortInterruptEventSource) and
+AppleUSBRequestCompleter so USB interrupt/request completion runs cleanly
+without altering early-boot IOPM queue scheduling on OPD2404.
+
+--- a/iokit/Kernel/IOWorkLoop.cpp
++++ b/iokit/Kernel/IOWorkLoop.cpp
+@@ -706,6 +706,9 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+ 		result = false;
+ 	} else if (IOEventSource::kActive & inEventSource->flags) {
+ 		result = true;
++	} else if (OSDynamicCast(IOInterruptEventSource, inEventSource) ||
++	    inEventSource->metaCast("AppleUSBRequestCompleter")) {
++		result = true;
+ 	} else if (controlG) {
+ 		void *  ptr1;
+ 		void *  ptr2;

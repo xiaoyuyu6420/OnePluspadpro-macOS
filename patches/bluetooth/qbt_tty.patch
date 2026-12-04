@@ -1,0 +1,208 @@
+--- a/qbt_tty.c
++++ b/qbt_tty.c
+@@ -16,6 +16,7 @@
+ #include <sys/select.h>
+ #include <sys/sysctl.h>
+ #include <sys/uio.h>
++#include <sys/ttycom.h>
+ #include <sys/vnode.h>
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+@@ -60,6 +61,8 @@
+     struct selinfo rsel,wsel;
+     struct bt_termios64 termios;
+     uint32_t speed;
++    bool tx_dirty;
++    uint64_t tx_session;
+     uint32_t rx_head,rx_len,tx_head,tx_len;
+     uint8_t rx[BT_TTY_FIFO],tx[BT_TTY_FIFO];
+     int boot;           /* -1 pending, 0 ready, else errno */
+@@ -79,6 +82,30 @@
+ {
+     if(bt_ops.wake)bt_ops.wake(bt_ops.context);
+ }
++/* Only the board executor checks the H4 queue and the GENI wire. */
++extern int opd2404_bt_modem_get(int *bits);
++extern int opd2404_bt_modem_set(int mask, int bits);
++extern uint32_t opd2404_bt_tty_drain_waiters;
++uint32_t opd2404_bt_tty_drain_waiters;
++bool opd2404_bt_tty_wire_idle(void);
++bool opd2404_bt_tty_wire_idle(void)
++{
++    lck_mtx_lock(&bt_tty_lock);
++    /* A writer may have enqueued bytes while the executor checked the wire. */
++    bool empty = bt_tty.tx_len == 0;
++    if (empty && bt_tty.tx_dirty) {
++        bt_tty.tx_dirty = false;
++        wakeup(&bt_tty.tx_dirty);
++    }
++    lck_mtx_unlock(&bt_tty_lock);
++    return empty;
++}
++static void bt_tty_cancel_drain(void)
++{
++    ++bt_tty.tx_session;
++    bt_tty.tx_dirty = false;
++    wakeup(&bt_tty.tx_dirty);
++}
+ static void bt_tty_termios_default(void)
+ {
+     memset(&bt_tty.termios,0,sizeof(bt_tty.termios));
+@@ -172,8 +199,17 @@
+ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unused,struct proc *p)
+ {
+     lck_mtx_lock(&bt_tty_lock);
++    struct timespec handoff_timeout = {30, 0};
++    while (bt_tty.closing) {
++        int wait_error = msleep(&bt_tty.closing, &bt_tty_lock, PZERO | PCATCH,
++                                "bthandoff", &handoff_timeout);
++        if (wait_error) {
++            lck_mtx_unlock(&bt_tty_lock);
++            return wait_error == EWOULDBLOCK ? EBUSY : wait_error;
++        }
++    }
+     if(bt_tty.open){lck_mtx_unlock(&bt_tty_lock);return EBUSY;}
+-    bt_tty.open=true;bt_tty.closing=false;
++    bt_tty.open=true;
+     bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
+     bt_tty_termios_default();
+     int boot=bt_tty.boot;
+@@ -198,13 +234,27 @@
+ {
+     lck_mtx_lock(&bt_tty_lock);
+     bt_tty.closing=true;
++    bt_tty_cancel_drain();
++    (void)opd2404_bt_modem_set(TIOCM_DTR | TIOCM_RTS, TIOCM_DTR | TIOCM_RTS);
+     bt_tty_wake_readers();bt_tty_wake_writers();
+     printf("[bluetooth tty] close rx_dropped=%llu\n",bt_tty.rx_dropped);
+-    bt_tty.open=bt_tty.closing=false;
++    bt_tty.open=false;
+     bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
+     lck_mtx_unlock(&bt_tty_lock);
+     bt_kick();
+     return 0;
++}
++/* Called by the board worker after detaching the old H4 client and handling
++ * any partial frame. Only then can the next open use the controller. */
++void opd2404_bt_tty_finish_close(void);
++void opd2404_bt_tty_finish_close(void)
++{
++    lck_mtx_lock(&bt_tty_lock);
++    if (bt_tty.closing) {
++        bt_tty.closing = false;
++        wakeup(&bt_tty.closing);
++    }
++    lck_mtx_unlock(&bt_tty_lock);
+ }
+ /* Called with the lock held. 0 while I/O may go on, EAGAIN while the controller starts. */
+ static int bt_tty_io_status(void)
+@@ -261,7 +311,10 @@
+         error=bt_tty_io_status();
+         /* This device has one writer (the daemon's HCI thread); another writer that took the room is reported, not interleaved. */
+         if(!error && n>BT_TTY_FIFO-bt_tty.tx_len) error=EIO;
+-        if(!error) bt_tty_fifo_put(bt_tty.tx,bt_tty.tx_head,&bt_tty.tx_len,chunk,n);
++        if (!error) {
++            bt_tty_fifo_put(bt_tty.tx,bt_tty.tx_head,&bt_tty.tx_len,chunk,n);
++            bt_tty.tx_dirty = true;
++        }
+         lck_mtx_unlock(&bt_tty_lock);
+         if(!error) bt_kick();
+     }
+@@ -282,6 +335,30 @@
+     lck_mtx_unlock(&bt_tty_lock);
+     return ready;
+ }
++/* Caller holds the tty lock. The worker acknowledges both the H4 queue and
++ * the hardware transmit engine after consuming this client's writes. */
++static int bt_tty_drain_locked(void)
++{
++    int error = bt_tty_io_status();
++    if (error || !bt_tty.tx_dirty) return error;
++    uint64_t session = bt_tty.tx_session;
++    struct timespec timeout = {30, 0};
++    __atomic_add_fetch(&opd2404_bt_tty_drain_waiters, 1, __ATOMIC_RELEASE);
++    bt_kick();
++    while (bt_tty.tx_dirty && session == bt_tty.tx_session && !error)
++        error = msleep(&bt_tty.tx_dirty, &bt_tty_lock, PZERO | PCATCH, "btwire", &timeout);
++    __atomic_sub_fetch(&opd2404_bt_tty_drain_waiters, 1, __ATOMIC_RELEASE);
++    if (session != bt_tty.tx_session) return EIO;
++    return error == EWOULDBLOCK ? EIO : error;
++}
++static void bt_tty_flush_input_locked(void)
++{
++    if (bt_tty.rx_len) {
++        bt_tty.rx_head = bt_tty.rx_len = 0;
++        /* Room is available to the worker just as it is after a read. */
++        bt_kick();
++    }
++}
+ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __unused,struct proc *p __unused)
+ {
+     int error=0;
+@@ -289,7 +366,12 @@
+     switch((uint32_t)cmd) {
+     case BT_TIOCGETA:
+         memcpy(data,&bt_tty.termios,sizeof(bt_tty.termios));break;
+-    case BT_TIOCSETA: case BT_TIOCSETAW: case BT_TIOCSETAF:
++    case BT_TIOCSETAW: case BT_TIOCSETAF:
++        error = bt_tty_drain_locked();
++        if (error) break;
++        if (cmd == BT_TIOCSETAF) bt_tty_flush_input_locked();
++        /* FALLTHROUGH */
++    case BT_TIOCSETA:
+         /* Recorded for the next TIOCGETA. The line is fixed at 8N1 with RTS/CTS at the speed of the bring-up. */
+         memcpy(&bt_tty.termios,data,sizeof(bt_tty.termios));break;
+     case BT_IOSSIOSPEED: {
+@@ -301,19 +383,31 @@
+     }
+     case BT_TIOCFLUSH: {
+         int what;memcpy(&what,data,sizeof(what));
+-        if(!what || (what&FREAD)) bt_tty.rx_head=bt_tty.rx_len=0;
++        if(!what || (what&FREAD)) bt_tty_flush_input_locked();
+         break;
+     }
+     case BT_TIOCOUTQ: {int n=(int)bt_tty.tx_len;memcpy(data,&n,sizeof(n));break;}
+     case BT_FIONREAD: {int n=(int)bt_tty.rx_len;memcpy(data,&n,sizeof(n));break;}
+-    case BT_TIOCMGET: {int lines=0x002|0x004|0x020|0x040|0x100;memcpy(data,&lines,sizeof(lines));break;}  /* DTR RTS CTS CAR DSR */
+-    case BT_TIOCDRAIN: {
+-        struct timespec timeout={1,0};
+-        while(bt_tty.tx_len && !error && !bt_tty_io_status())error=msleep(&bt_tty.tx_len,&bt_tty_lock,PZERO|PCATCH,"btdrain",&timeout);
+-        if(error==EWOULDBLOCK) error=0;
+-        break;
+-    }
+-    case BT_TIOCEXCL: case BT_TIOCNXCL: case BT_TIOCMSET: case BT_TIOCMBIS: case BT_TIOCMBIC: case BT_TIOCSDTR: case BT_TIOCCDTR:
++    case BT_TIOCMGET: {
++        int lines;
++        error = opd2404_bt_modem_get(&lines);
++        if (!error) memcpy(data, &lines, sizeof(lines));
++        break;
++    }
++    case BT_TIOCMSET: case BT_TIOCMBIS: case BT_TIOCMBIC: {
++        int lines;
++        memcpy(&lines, data, sizeof(lines));
++        int mask = cmd == BT_TIOCMSET ? TIOCM_RTS | TIOCM_DTR : lines;
++        error = opd2404_bt_modem_set(mask, cmd == BT_TIOCMBIC ? 0 : lines);
++        break;
++    }
++    case BT_TIOCSDTR: case BT_TIOCCDTR:
++        error = opd2404_bt_modem_set(TIOCM_DTR, cmd == BT_TIOCSDTR ? TIOCM_DTR : 0);
++        break;
++    case BT_TIOCDRAIN:
++        error = bt_tty_drain_locked();
++        break;
++    case BT_TIOCEXCL: case BT_TIOCNXCL:
+     case BT_FIONBIO: case BT_FIOASYNC:
+         break;
+     default:
+@@ -404,7 +498,10 @@
+     if(firmware) strlcpy(bt_tty.firmware,firmware,sizeof(bt_tty.firmware));
+     if(enabled && !error){bt_tty.speed=speed;if(!bt_tty.open)bt_tty_termios_default();}
+     bt_tty.boot=error?error:enabled?0:ENETDOWN;
+-    if(!enabled || error)bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
++    if (!enabled || error) {
++        bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
++        bt_tty_cancel_drain();
++    }
+     bt_tty.power_pending=false;bt_tty.power_result=error;
+     printf("[bluetooth tty] power=%u error=%d firmware=%s speed=%u\n",enabled,error,firmware?firmware:"",speed);
+     wakeup(&bt_tty.boot);

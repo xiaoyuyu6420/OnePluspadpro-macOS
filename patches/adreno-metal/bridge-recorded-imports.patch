@@ -1,0 +1,53 @@
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -319,6 +319,9 @@
+ /* Runs on actual scheduling, before completion. Not called if submission fails before scheduling.
+  * The caller keeps context alive until completion (or a refused commit). */
+ bool nmb_command_buffer_on_scheduled(NmbCommandBuffer *, void (*handler)(void *context), void *context);
++// The driver copies the bounded import list for this Metal command buffer before commit.
++typedef void (*NmbRecordedImports)(uint64_t, const uintptr_t *, const uint32_t *, uint32_t);
++bool nmb_command_buffer_recorded_imports(NmbCommandBuffer *, NmbRecordedImports, const uintptr_t *, const uint32_t *, uint32_t);
+ bool nmb_command_buffer_commit(NmbCommandBuffer *);
+ /* Wait for scheduling and scheduled handlers only; false on a refused wait. */
+ bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *);
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -2834,6 +2834,36 @@
+     })
+ }
+ 
++/// # Safety
++/// For a nonempty list, both arrays must contain `count` elements. The function
++/// pointer is supplied by the Vulkan driver loaded for the lifetime of this device.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_command_buffer_recorded_imports(
++    buffer: *mut NmbCommandBuffer,
++    observe: unsafe extern "C" fn(u64, *const usize, *const u32, u32),
++    pointers: *const usize,
++    modes: *const u32,
++    count: u32,
++) -> bool {
++    guard(false, || {
++        let cb = &get(buffer)?.0;
++        if count > 64 || (count != 0 && (pointers.is_null() || modes.is_null())) {
++            return Ok(false);
++        }
++        let (pointers, modes) = if count == 0 {
++            (Vec::new(), Vec::new())
++        } else {
++            // SAFETY: the native caller owns both arrays for this call; the scheduler receives copies.
++            unsafe { (std::slice::from_raw_parts(pointers, count as usize).to_vec(),
++                      std::slice::from_raw_parts(modes, count as usize).to_vec()) }
++        };
++        Ok(cb.set_recorded_import_observer(std::sync::Arc::new(move |recording| {
++            // SAFETY: this recording belongs to the loaded driver and the closure owns both arrays.
++            unsafe { observe(recording, pointers.as_ptr(), modes.as_ptr(), count) }
++        })))
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_commit(command_buffer: *mut NmbCommandBuffer) -> bool {
+     let began = TIMING_LOG.get().map(|_| std::time::Instant::now());

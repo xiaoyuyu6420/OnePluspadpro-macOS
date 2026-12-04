@@ -1,0 +1,14 @@
+Describe the full shim plus FD in the Android ARM64 image header.
+The copy loop still copies exactly FD_SIZE bytes from _Payload to FD_BASE.
+
+--- a/BootShim/BootShim.S
++++ b/BootShim/BootShim.S
+@@ -7,7 +7,7 @@
+   .quad FD_BASE         /* Text Offset */
+ 
+ _StackSize:
+-  .quad FD_SIZE         /* Image Size */
++  .quad FD_SIZE + (_Payload - _Head) /* Full uncompressed image size */
+   .quad 0               /* Flags */
+   .quad 0               /* Reserved */
+   .quad 0               /* Reserved */

@@ -1,0 +1,264 @@
+--- a/crates/metal2vulkan-runtime/src/pipeline/render.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+@@ -52,13 +52,12 @@
+ use super::{compile_error, stand_in, PipelineOptions, PIPELINES, PLANS, VARIANTS};
+ use crate::argument_table::{AtBindViews, ReadSlots};
+ use crate::binary_archive::{self, Used};
+-use crate::color_reformat::Routing;
+ use crate::degradation::{BoundFormats, CompiledPipeline, Degradation, Occurrence};
+ use crate::device::carry::{CallHold, LetGo, PartsCalls};
+ use crate::device::{device_error, lock, shared_draw_lock};
+ use crate::error::{internal, invalid, ArchivedPipeline, Error, Problem, RuntimeGap};
+ use crate::released_programs::KeptProgram;
+-use crate::render::{KeptShapes, PlanFacts};
++use crate::render::{KeptShapes, PassRouting, PlanFacts};
+ use crate::render_pass::MAX_COLOR_ATTACHMENTS;
+ use crate::render_target::RenderPassObject;
+ use crate::residency::{every_render_stage, handle_stages};
+@@ -342,7 +341,7 @@
+     /// first, at most [`LAST_PIPELINES`] (`RenderVariant::begin_graphics_pipeline`).
+     last_pipelines: Mutex<VecDeque<LastPipeline>>,
+     /// Its routing into the pass colors it was last set in a pass of (`GraphicsState::routed`).
+-    routed: Mutex<Option<(PassColors, Result<Arc<Routing>, u32>)>>,
++    routed: Mutex<Option<(PassColors, Result<PassRouting, u32>)>>,
+     /// What its pool pieces hold (`piece_holds.rs`): its draws' makings, kept here so a pool
+     /// thread never holds the device's last reference.
+     pieces: Arc<PieceHolds<PieceHeld>>,
+@@ -2493,13 +2492,13 @@
+     pub(crate) fn routed(
+         &self,
+         pass: &PassColors,
+-        route: impl FnOnce() -> Result<Routing, u32>,
+-    ) -> Result<Arc<Routing>, u32> {
++        route: impl FnOnce() -> Result<PassRouting, u32>,
++    ) -> Result<PassRouting, u32> {
+         let mut routed = lock(&self.0.routed);
+         if let Some((_, routing)) = routed.as_ref().filter(|(colors, _)| colors == pass) {
+             return routing.clone();
+         }
+-        let routing = route().map(Arc::new);
++        let routing = route();
+         *routed = Some((*pass, routing.clone()));
+         routing
+     }
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -929,7 +929,7 @@
+     bias: Option<DepthBiasEffect>,
+     /// Where its colors go among the pass's.
+     routing: Arc<Routing>,
+-    /// The pass's colors it zeroes and its own it drops (`ShapeInputs::routed_colors`): the
++    /// The pass's colors it zeroes and its own it drops (`RoutedColors`): the
+     /// encoder's, held, where it keeps them for its pipeline state in its pass (`Routed`).
+     routed_colors: Arc<RoutedColors>,
+     /// Its `VkPipeline` takes the last provoking vertex (`render/provoking.rs`,
+@@ -2160,13 +2160,18 @@
+ 
+ /// A drawing state's routing into a pass's colors (`ShapeInputs::routing`), with the state and
+ /// the pass's color formats it was found for, and the colors a draw of it zeroes and drops by
+-/// that routing (`ShapeInputs::routed_colors`): each a function of those alone.
++/// that routing (`RoutedColors`): each a function of those alone.
+ struct Routed {
+     state: DrawingState,
+     pass: [Option<PixelFormat>; MAX_COLOR_ATTACHMENTS],
+-    routing: Result<Arc<Routing>, u32>,
+-    /// `None` where the state's routing is refused.
+-    colors: Option<Arc<RoutedColors>>,
++    result: Result<PassRouting, u32>,
++}
++
++/// Immutable results for a pipeline and one complete array of pass color formats.
++#[derive(Clone)]
++pub(crate) struct PassRouting {
++    routing: Arc<Routing>,
++    colors: Arc<RoutedColors>,
+ }
+ 
+ /// The pass colors a draw of a drawing state zeroes, and the state's colors it drops, by its
+@@ -2873,7 +2878,8 @@
+         // routed draw that fetches or reads a color, or declares an imageblock, and a mesh render
+         // pipeline's state routed at all, are refused (unmeasured). A pass whose draws may fetch
+         // through input attachments routes the others, its input attachments at their indices.
+-        let routing = self.routing(pipeline).map_err(refused)?;
++        let resolved = self.routing(pipeline).map_err(refused)?;
++        let routing = resolved.routing;
+         let mesh = descriptor.vertex().is_none();
+         let reads = |index: u32| {
+             graphics
+@@ -2918,7 +2924,7 @@
+                 .iter()
+                 .flatten()
+                 .any(|a| !a.write_mask.is_empty() || a.blend.is_some());
+-            if !independent && writes && self.zeroed_colors(pipeline, &routing).is_empty() {
++            if !independent && writes && resolved.colors.zeroed.is_empty() {
+                 return Err(Error::Unsupported(metal2vulkan::error::Unsupported::needs(
+                     metal2vulkan::error::Feature::IndependentBlending,
+                     metal2vulkan::error::Capability::Feature(VkFeature::IndependentBlend),
+@@ -3218,14 +3224,9 @@
+         // Routed once here: the check and each draw read it (`routing`).
+         if let RenderStateKind::Graphics(graphics) = state.kind() {
+             let pass = self.layout.pass_formats();
+-            let routing = graphics.routed(&pass, || ShapeInputs::route(graphics, &pass));
+-            let colors = routing
+-                .as_ref()
+-                .ok()
+-                .map(|routing| Arc::new(self.shape_inputs().colors_by(graphics, routing)));
++            let result = self.shape_inputs().routing(graphics);
+             self.routed = Some(Routed {
+-                routing,
+-                colors,
++                result,
+                 state: graphics.clone(),
+                 pass,
+             });
+@@ -8924,17 +8925,13 @@
+         match self.pipeline.as_ref().map(RenderPipelineState::kind) {
+             Some(RenderStateKind::Graphics(state)) => {
+                 let colors = &state.base().graphics.color_attachments;
+-                let Ok(routing) = self.shape_inputs().routing(state) else {
++                let Ok(resolved) = self.shape_inputs().routing(state) else {
+                     self.again = Default::default();
+                     return Err(internal("a draw of a state its pass refuses"));
+                 };
+-                let zeroed = !self
+-                    .shape_inputs()
+-                    .routed_colors(state, &routing)
+-                    .zeroed
+-                    .is_empty();
++                let zeroed = !resolved.colors.zeroed.is_empty();
+                 let writes = linear_attachment::writes(colors);
+-                let writes = linear_attachment::pass_writes(&writes, &routing, zeroed);
++                let writes = linear_attachment::pass_writes(&writes, &resolved.routing, zeroed);
+                 self.coverage.add(&writes, rects)
+             }
+             _ => self.coverage.everywhere(),
+--- a/crates/metal2vulkan-runtime/src/render/draw_shape.rs
++++ b/crates/metal2vulkan-runtime/src/render/draw_shape.rs
+@@ -64,7 +64,7 @@
+ use super::draw_problem;
+ use super::line_width::{self, LineRoute};
+ use super::provoking;
+-use super::{Assembly, DrawSettings, DrawState, Routed, RoutedColors};
++use super::{Assembly, DrawSettings, DrawState, PassRouting, Routed, RoutedColors};
+ use crate::amplification::Amplification;
+ use crate::color_reformat::{self, Routing};
+ use crate::degradation::Degradation;
+@@ -124,13 +124,21 @@
+     /// lowest color that moves. The one the encoder kept as `pipeline` was set
+     /// (`RenderCommandEncoder::set_render_pipeline_state`) where the pass's colors
+     /// are still the ones it was found for, else found again.
+-    pub(super) fn routing(&self, pipeline: &DrawingState) -> Result<Arc<Routing>, u32> {
++    pub(super) fn routing(&self, pipeline: &DrawingState) -> Result<PassRouting, u32> {
+         let pass = self.layout.formats();
+         match self.routed {
+             Some(routed) if routed.state.same(pipeline) && routed.pass == pass => {
+-                routed.routing.clone()
++                routed.result.clone()
+             }
+-            _ => pipeline.routed(&pass, || Self::route(pipeline, &pass)),
++            _ => pipeline.routed(&pass, || {
++                let routing = Self::route(pipeline, &pass)?;
++                let zeroed = Self::zeroed_colors(pipeline, &routing, &pass);
++                let dropped = Self::dropped_colors(pipeline, &routing, zeroed.is_empty());
++                Ok(PassRouting {
++                    routing: Arc::new(routing),
++                    colors: Arc::new(RoutedColors { zeroed, dropped }),
++                })
++            }),
+         }
+     }
+ 
+@@ -152,34 +160,6 @@
+         }
+     }
+ 
+-    /// The pass colors a draw of `pipeline`, routed by `routing`, zeroes and the colors of its own
+-    /// it drops: those the encoder kept as `pipeline` was set where the pass's colors are still
+-    /// the ones they were found for (a function of the state and those colors alone, as `routing`
+-    /// is), else found again.
+-    pub(super) fn routed_colors(
+-        &self,
+-        pipeline: &DrawingState,
+-        routing: &Routing,
+-    ) -> Arc<RoutedColors> {
+-        match self.routed {
+-            Some(Routed {
+-                state,
+-                pass,
+-                colors: Some(colors),
+-                ..
+-            }) if state.same(pipeline) && *pass == self.layout.formats() => Arc::clone(colors),
+-            _ => Arc::new(self.colors_by(pipeline, routing)),
+-        }
+-    }
+-
+-    /// [`zeroed_colors`](Self::zeroed_colors) and [`dropped_colors`](Self::dropped_colors) of a
+-    /// draw of `pipeline` routed by `routing`.
+-    pub(super) fn colors_by(&self, pipeline: &DrawingState, routing: &Routing) -> RoutedColors {
+-        let zeroed = self.zeroed_colors(pipeline, routing);
+-        let dropped = self.dropped_colors(pipeline, routing, zeroed.is_empty());
+-        RoutedColors { zeroed, dropped }
+-    }
+-
+     /// The pass's colors at no place of `pipeline`'s record (`routing`), the pass's format of
+     /// each by the location the draw references it at, where plain Metal zeroes them at every
+     /// sample a draw covers (`color_reformat::Uncovered::Zeroed`; Metal probes, probes): a draw
+@@ -187,10 +167,10 @@
+     /// where Metal keeps them (a state color blended reading the destination, or writing some of
+     /// its channels alone), and for a mesh render pipeline's state and a state that writes no color
+     /// (what Metal stores there is unmeasured), which are refused such a pass.
+-    pub(super) fn zeroed_colors(
+-        &self,
++    fn zeroed_colors(
+         pipeline: &DrawingState,
+         routing: &Routing,
++        formats: &[Option<PixelFormat>],
+     ) -> BTreeMap<u32, PixelFormat> {
+         let descriptor = pipeline.descriptor();
+         let colors = descriptor.color_attachments();
+@@ -201,7 +181,6 @@
+         {
+             return BTreeMap::new();
+         }
+-        let formats = self.layout.formats();
+         routing
+             .uncovered
+             .iter()
+@@ -221,7 +200,6 @@
+     /// subpass leaves out where the state has no color, which the function may write all the same.
+     /// Empty for a state without a fragment function, which writes no color.
+     fn dropped_colors(
+-        &self,
+         pipeline: &DrawingState,
+         routing: &Routing,
+         none_zeroed: bool,
+@@ -484,10 +462,11 @@
+         // pipeline's colors the pass lacks, whose writes are dropped.
+         // Each by its place in Metal's per-sample record (`routing`), the draw's subpass
+         // referencing each pass color at the location the state's color there writes.
+-        let routing = self
++        let resolved = self
+             .routing(pipeline)
+             .map_err(|_| internal("a draw of a state its pass refuses"))?;
+-        let routed_colors = self.routed_colors(pipeline, &routing);
++        let routing = resolved.routing;
++        let routed_colors = resolved.colors;
+         // A compensated depth, which a vertex clamp takes natively too, replaces the native
+         // range (`clamp_draw_depth`).
+         let compensated = compensation.is_some_and(|c| c.depth.is_some());
+--- a/crates/metal2vulkan-runtime/src/render/call_checks.rs
++++ b/crates/metal2vulkan-runtime/src/render/call_checks.rs
+@@ -467,11 +467,11 @@
+     /// Whether a draw of `pipeline` renders a pass color in another format than its attachment's
+     /// (`ShapeInputs::viewing`, which reads the attachment as the lowering keeps it).
+     fn reformats(&self, device: &Device, pipeline: &DrawingState) -> bool {
+-        let Ok(routing) = self.shape_inputs(device).routing(pipeline) else {
++        let Ok(resolved) = self.shape_inputs(device).routing(pipeline) else {
+             return false;
+         };
+         let wanted = pipeline.descriptor().color_formats();
+-        routing.placed.iter().any(|(&index, &other)| {
++        resolved.routing.placed.iter().any(|(&index, &other)| {
+             let pass = self
+                 .layout
+                 .colors

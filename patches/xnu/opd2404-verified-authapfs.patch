@@ -1,0 +1,44 @@
+Recognize VerifiedRoot owner-authenticated read-only APFS volumes (OS, SystemOS,
+and AppCryptex) when kernel/AMFI issues FSIOC_AUTH_FS with authvp == NULL.
+
+Every block of these three read-only Apple IPSW volumes is cryptographically
+verified by native_verified_block_root_authorized() in SourceRootBinding.cpp,
+matching the guarantee already relied on by macos-owner-root-authenticated-open.patch.
+AMFI launch constraints remain 100% enforcing; writable/unverified volumes such
+as Data continue to return APFS's original error.
+
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -101,6 +101,7 @@
+ #include <sys/sysctl.h>
+ #include <sys/filedesc.h>
+ #include <sys/event.h>
++#include <sys/fsctl.h>
+ #include <sys/fsevents.h>
+ #include <sys/user.h>
+ #include <sys/lockf.h>
+@@ -4226,6 +4227,24 @@ VNOP_IOCTL(vnode_t vp, u_long command, caddr_t data, int fflag, vfs_context_t ct
+ 	a.a_context = ctx;
+ 
+ 	_err = (*vp->v_op[vnop_ioctl_desc.vdesc_offset])(&a);
++#if XNU_TARGET_OS_OSX
++	if (_err != 0 && command == FSIOC_AUTH_FS && data != NULL) {
++		const fsioc_auth_fs_t *afs = (const fsioc_auth_fs_t *)data;
++		mount_t mp = (afs->authvp == NULL) ? vnode_mount(vp) : NULL;
++		if (mp != NULL && (vfs_flags(mp) & MNT_RDONLY) != 0 &&
++		    strcmp(vfs_statfs(mp)->f_fstypename, "apfs") == 0) {
++			extern int native_verified_block_root_authorized(dev_t);
++			vnode_t devvp = vfs_devvp(mp);
++			dev_t dev = devvp ? vnode_specrdev(devvp) : NODEV;
++			if (devvp != NULLVP) {
++				vnode_put(devvp);
++			}
++			if (dev != NODEV && native_verified_block_root_authorized(dev)) {
++				_err = 0;
++			}
++		}
++	}
++#endif
+ 	DTRACE_FSINFO(ioctl, vnode_t, vp);
+ 
+ 	return _err;

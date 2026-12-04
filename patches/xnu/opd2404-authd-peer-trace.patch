@@ -1,0 +1,94 @@
+Trace the original authd peer lookup in the OPD2404 direct-UFS build.
+Retain the syscall results and the original audit-token comparison.
+Kinds: 0 csops; 1 csops_audittoken; 2 pidpath; 3 audit-token version mismatch.
+
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3675,11 +3675,22 @@
+ 
+ /* Code Signing related routines */
+ 
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++extern void opd2404_note_authd_peer_lookup(unsigned, int, int, unsigned, unsigned, int);
++#endif
++
+ int
+ csops(__unused proc_t p, struct csops_args *uap, __unused int32_t *retval)
+ {
+-	return csops_internal(uap->pid, uap->ops, uap->useraddr,
+-	           uap->usersize, USER_ADDR_NULL);
++	int error = csops_internal(uap->pid, uap->ops, uap->useraddr,
++	    uap->usersize, USER_ADDR_NULL);
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	int caller = proc_getpid(p);
++	if (uap->pid != caller && !strcmp(proc_best_name(p), "authd")) {
++		opd2404_note_authd_peer_lookup(0, caller, uap->pid, uap->ops, 0, error);
++	}
++#endif
++	return error;
+ }
+ 
+ int
+@@ -3688,8 +3699,15 @@
+ 	if (uap->uaudittoken == USER_ADDR_NULL) {
+ 		return EINVAL;
+ 	}
+-	return csops_internal(uap->pid, uap->ops, uap->useraddr,
+-	           uap->usersize, uap->uaudittoken);
++	int error = csops_internal(uap->pid, uap->ops, uap->useraddr,
++	    uap->usersize, uap->uaudittoken);
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	int caller = proc_getpid(p);
++	if (uap->pid != caller && !strcmp(proc_best_name(p), "authd")) {
++		opd2404_note_authd_peer_lookup(1, caller, uap->pid, uap->ops, 0, error);
++	}
++#endif
++	return error;
+ }
+ 
+ static int
+@@ -3778,6 +3796,13 @@
+ 		}
+ 		/* verify the audit token pid/idversion matches with proc */
+ 		if ((token.val[5] != upid) || (token.val[7] != uidversion)) {
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++			proc_t caller = current_proc();
++			if (!strcmp(proc_best_name(caller), "authd")) {
++				opd2404_note_authd_peer_lookup(3, proc_getpid(caller), pid,
++				    token.val[7], uidversion, ESRCH);
++			}
++#endif
+ 			error = ESRCH;
+ 			goto out;
+ 		}
+--- a/bsd/kern/proc_info.c
++++ b/bsd/kern/proc_info.c
+@@ -283,6 +283,10 @@
+ 
+ /***************************** proc_info ********************/
+ 
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++extern void opd2404_note_authd_peer_lookup(unsigned, int, int, unsigned, unsigned, int);
++#endif
++
+ int
+ proc_info(__unused struct proc *p, struct proc_info_args * uap, int32_t *retval)
+ {
+@@ -309,7 +313,16 @@
+ 		/* pid contains type and flavor contains typeinfo */
+ 		return proc_listpids(pid, flavor, buffer, buffersize, retval);
+ 	case PROC_INFO_CALL_PIDINFO:
+-		return proc_pidinfo(pid, flags, ext_id, flavor, arg, buffer, buffersize, retval);
++	{
++		int error = proc_pidinfo(pid, flags, ext_id, flavor, arg, buffer, buffersize, retval);
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++		proc_t caller = current_proc();
++		if (flavor == PROC_PIDPATHINFO && !strcmp(proc_best_name(caller), "authd")) {
++			opd2404_note_authd_peer_lookup(2, proc_getpid(caller), pid, flavor, flags, error);
++		}
++#endif
++		return error;
++	}
+ 	case PROC_INFO_CALL_PIDFDINFO:
+ 		return proc_pidfdinfo(pid, flavor, (int)arg, buffer, buffersize, retval);
+ 	case PROC_INFO_CALL_KERNMSGBUF:

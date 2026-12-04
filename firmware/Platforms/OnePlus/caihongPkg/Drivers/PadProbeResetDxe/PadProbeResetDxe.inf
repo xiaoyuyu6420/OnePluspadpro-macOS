@@ -1,0 +1,59 @@
+[Defines]
+  INF_VERSION = 0x00010019
+  BASE_NAME = PadProbeResetDxe
+  FILE_GUID = 34508051-5C16-46C9-863D-8690F24D0264
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT = PadProbeResetEntry
+[Sources]
+  PadProbeResetDxe.c
+[Packages]
+  AdvLoggerPkg/AdvLoggerPkg.dec
+  MdePkg/MdePkg.dec
+  QcomPkg/QcomPkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+[LibraryClasses]
+  AdvancedLoggerAccessLib
+  ArmSmcLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DevicePathLib
+  DxeServicesLib
+  FdtLib
+  HobLib
+  IoLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  UefiDriverEntryPoint
+[Guids]
+  gEfiDebugImageInfoTableGuid
+  gEfiEndOfDxeEventGroupGuid
+  gEfiEventExitBootServicesGuid
+  gEfiEventReadyToBootGuid
+  gEfiHobMemoryAllocStackGuid
+  gSiliciumEntryArgHobGuid
+[Protocols]
+  gEfiBdsArchProtocolGuid
+  gEfiPartitionInfoProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiCapsuleArchProtocolGuid
+  gEfiClockProtocolGuid
+  gEfiCpuArchProtocolGuid
+  gEfiDiskIoProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+  gEfiMetronomeArchProtocolGuid
+  gEfiMonotonicCounterArchProtocolGuid
+  gEfiRealTimeClockArchProtocolGuid
+  gEfiResetArchProtocolGuid
+  gEfiRuntimeArchProtocolGuid
+  gEfiSecurityArchProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiTimerArchProtocolGuid
+  gEfiVariableArchProtocolGuid
+  gEfiVariableWriteArchProtocolGuid
+  gEfiWatchdogTimerArchProtocolGuid
+[Depex]
+  gEfiTimerArchProtocolGuid

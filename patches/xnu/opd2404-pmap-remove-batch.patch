@@ -1,0 +1,27 @@
+Use the existing bounded remove loop for OPD2404. Task teardown reached
+31.660 ms with preemption disabled while reclaiming a 16 KiB leaf table
+even after all eight GIC SPI IPI trigger configurations matched readback.
+
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -4596,7 +4596,7 @@ pmap_remove_options(
+ 	while (va < end) {
+ 		vm_map_address_t l;
+ 
+-#if XNU_TARGET_OS_XR
++#if XNU_TARGET_OS_XR || (defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404)
+ 		/* rdar://84856940 */
+ 		unsigned int const BATCH_SIZE = 128 * pt_attr_leaf_size(pt_attr);
+ 
+@@ -4608,9 +4608,9 @@ pmap_remove_options(
+ 			// We're not allowed to cross an L2 boundary.
+ 			l = l_twig;
+ 		}
+-#else /* XNU_TARGET_OS_XR */
++#else
+ 		l = ((va + pt_attr_twig_size(pt_attr)) & ~pt_attr_twig_offmask(pt_attr));
+-#endif /* XNU_TARGET_OS_XR */
++#endif
+ 		if (l > end) {
+ 			l = end;
+ 		}

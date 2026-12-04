@@ -1,0 +1,245 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -668,9 +668,24 @@
+    uint32_t original_value;
+ };
+ 
++#ifdef TU_HAS_DARWIN
++struct tu_darwin_host_scope {
++   bool tagged;
++   bool requires_full;
++   uint32_t count;
++   uintptr_t ptrs[64];
++   uint32_t modes[64];
++};
++void tu_darwin_collect_recorded_scopes(struct tu_device *device, void *submit,
++                                       struct tu_cmd_buffer **buffers, uint32_t count);
++#endif
++
+ struct tu_cmd_buffer
+ {
+    struct vk_command_buffer vk;
++#ifdef TU_HAS_DARWIN
++   struct tu_darwin_host_scope host_scope;
++#endif
+ 
+    struct tu_device *device;
+ 
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4654,6 +4654,9 @@
+ {
+    struct tu_cmd_buffer *cmd_buffer =
+       container_of(vk_cmd_buffer, struct tu_cmd_buffer, vk);
++#ifdef TU_HAS_DARWIN
++   cmd_buffer->host_scope = {};
++#endif
+ 
+    VkResult status_check_result = VK_SUCCESS;
+    if (TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS))
+@@ -6720,6 +6723,11 @@
+                       const VkCommandBuffer *pCmdBuffers)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++#ifdef TU_HAS_DARWIN
++   // The primary annotation cannot describe an externally recorded secondary.
++   if (commandBufferCount)
++      cmd->host_scope.requires_full = true;
++#endif
+    VkResult result;
+ 
+    assert(commandBufferCount > 0);
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -515,6 +515,11 @@
+                          autotune_cs->entry_count);
+    }
+ 
++#ifdef TU_HAS_DARWIN
++   if (perf_pass_index == ~0u && !u_trace_submission_data && !autotune_cs)
++      tu_darwin_collect_recorded_scopes(device, submit, cmd_buffers, cmdbuf_count);
++#endif
++
+    if (cmdbuf_count && FD_RD_DUMP(ENABLE) &&
+        fd_rd_output_begin(&queue->device->rd_output,
+                           queue->device->vk.current_frame, queue->device->submit_count)) {
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -221,38 +221,53 @@
+ }
+ 
+ enum { DARWIN_SCOPED_IMPORT_MAX = 64 };
+-struct darwin_scoped_submit_state {
+-   bool active;
+-   uint32_t count;
+-   uintptr_t ptrs[DARWIN_SCOPED_IMPORT_MAX];
+-   uint32_t modes[DARWIN_SCOPED_IMPORT_MAX];
+-};
+-static thread_local struct darwin_scoped_submit_state darwin_scoped_submit;
+-
++static bool darwin_has_opaque_addresses;
++extern "C" __attribute__((visibility("default"))) void tu_darwin_disable_recorded_imports(void);
++extern "C" __attribute__((visibility("default"))) void tu_darwin_disable_recorded_imports(void)
++{
++   __atomic_store_n(&darwin_has_opaque_addresses, true, __ATOMIC_RELEASE);
++}
++
++static bool
++darwin_append_host_import(tu_darwin_host_scope *scope, uintptr_t ptr, uint32_t mode)
++{
++   if (!ptr || (mode != 1 && mode != 3))
++      return false;
++   for (unsigned i = 0; i < scope->count; ++i) {
++      if (scope->ptrs[i] == ptr) {
++         scope->modes[i] |= mode;
++         return true;
++      }
++   }
++   if (scope->count == ARRAY_SIZE(scope->ptrs))
++      return false;
++   const unsigned i = scope->count++;
++   scope->ptrs[i] = ptr;
++   scope->modes[i] = mode;
++   return true;
++}
++
++/* An encoder's Vulkan command buffer remains executable until its pool resets it.
++ * Merge repeat tags for the same recording; never narrow an in-flight recording. */
+ extern "C" __attribute__((visibility("default"))) void
+-tu_darwin_begin_scoped_submit(const void *const *ptrs, const uint32_t *modes, uint32_t count);
++tu_darwin_set_recorded_imports(uint64_t raw, const uintptr_t *ptrs,
++                               const uint32_t *modes, uint32_t count);
+ extern "C" __attribute__((visibility("default"))) void
+-tu_darwin_begin_scoped_submit(const void *const *ptrs, const uint32_t *modes, uint32_t count)
+-{
+-   if (count > DARWIN_SCOPED_IMPORT_MAX || (count && (!ptrs || !modes))) {
+-      darwin_scoped_submit.active = false;
+-      darwin_scoped_submit.count = 0;
++tu_darwin_set_recorded_imports(uint64_t raw, const uintptr_t *ptrs,
++                               const uint32_t *modes, uint32_t count)
++{
++   if (!raw)
+       return;
+-   }
+-   darwin_scoped_submit.active = true;
+-   darwin_scoped_submit.count = count;
+-   for (uint32_t i = 0; i < count; i++) {
+-      darwin_scoped_submit.ptrs[i] = (uintptr_t)ptrs[i];
+-      darwin_scoped_submit.modes[i] = (modes[i] & 2u) ? 3u : 1u;
+-   }
+-}
+-
+-extern "C" __attribute__((visibility("default"))) void tu_darwin_end_scoped_submit(void);
+-extern "C" __attribute__((visibility("default"))) void
+-tu_darwin_end_scoped_submit(void)
+-{
+-   darwin_scoped_submit.active = false;
+-   darwin_scoped_submit.count = 0;
++   VK_FROM_HANDLE(tu_cmd_buffer, cmd, (VkCommandBuffer)(uintptr_t)raw);
++   pthread_mutex_lock(&cmd->device->submit_mutex);
++   tu_darwin_host_scope *scope = &cmd->host_scope;
++   if (count > ARRAY_SIZE(scope->ptrs) || (count && (!ptrs || !modes)))
++      scope->requires_full = true;
++   for (unsigned i = 0; !scope->requires_full && i < count; ++i)
++      if (!darwin_append_host_import(scope, ptrs[i], modes[i]))
++         scope->requires_full = true;
++   scope->tagged = true;
++   pthread_mutex_unlock(&cmd->device->submit_mutex);
+ }
+ 
+ static kern_return_t
+@@ -1300,6 +1315,7 @@
+ /* ---- submissions ---- */
+ 
+ struct tu_darwin_queue_submit {
++   tu_darwin_host_scope host_scope;
+    struct util_dynarray commands; /* NativeAdrenoAbiSubmitBuffer */
+    struct util_dynarray starts;   /* uint32_t: the index in commands where a command buffer that sets up its own state begins */
+ };
+@@ -1321,6 +1337,30 @@
+ {
+    return vk_zalloc(&device->vk.alloc, sizeof(struct tu_darwin_queue_submit), 8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++}
++
++/* Called under the Turnip submission mutex after dynamic command buffers have
++ * been inserted. The private submit owns its union even when the scheduler
++ * combines multiple Metal buffers or the Vulkan queue deferred the work. */
++void
++tu_darwin_collect_recorded_scopes(struct tu_device *device, void *opaque,
++                                  struct tu_cmd_buffer **buffers, uint32_t count)
++{
++   if (device->instance->knl->submit_create != darwin_submit_create)
++      return;
++   auto *scope = &static_cast<tu_darwin_queue_submit *>(opaque)->host_scope;
++   if (!count)
++      return;
++   for (uint32_t i = 0; i < count; ++i) {
++      const auto &part = buffers[i]->host_scope;
++      if (!part.tagged || part.requires_full ||
++          (buffers[i]->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
++         return;
++      for (unsigned k = 0; k < part.count; ++k)
++         if (!darwin_append_host_import(scope, part.ptrs[k], part.modes[k]))
++            return;
++   }
++   scope->tagged = true;
+ }
+ 
+ static void
+@@ -1591,31 +1631,36 @@
+ }
+ 
+ static bool
+-darwin_resolve_scoped_submit(struct tu_device *dev,
++darwin_resolve_scoped_submit(struct tu_device *dev, const tu_darwin_host_scope &scope,
+                              NativeAdrenoAbiSubmitBuffer out[DARWIN_SCOPED_IMPORT_MAX],
+                              unsigned *out_count)
+ {
+    *out_count = 0;
+-   if (!darwin_scoped_submit.active)
++   if (!scope.tagged || __atomic_load_n(&darwin_has_opaque_addresses, __ATOMIC_ACQUIRE))
+       return false;
+ 
+    unsigned n = 0;
+    pthread_mutex_lock(&darwin_host_imports_lock);
+-   for (uint32_t i = 0; i < darwin_scoped_submit.count; i++) {
+-      const uintptr_t ptr = darwin_scoped_submit.ptrs[i];
++   for (uint32_t i = 0; i < scope.count; i++) {
++      const uintptr_t ptr = scope.ptrs[i];
+       const struct darwin_host_import_entry *found = NULL;
+       for (unsigned j = darwin_host_import_count; j-- > 0;) {
+          const struct darwin_host_import_entry *e = &darwin_host_imports[j];
+          if (e->dev == dev && ptr >= e->base && (uint64_t)(ptr - e->base) < e->size) {
++            // Multiple native mappings can cover one CPU pointer. Only an
++            // unambiguous live import can be represented by a single handle.
++            if (found && found->handle != e->handle) {
++               pthread_mutex_unlock(&darwin_host_imports_lock);
++               return false;
++            }
+             found = e;
+-            break;
+          }
+       }
+       if (!found) {
+          pthread_mutex_unlock(&darwin_host_imports_lock);
+          return false;
+       }
+-      const uint32_t mode = (found->permissions == 1u) ? 1u : darwin_scoped_submit.modes[i];
++      const uint32_t mode = (found->permissions == 1u) ? 1u : scope.modes[i];
+       bool dup = false;
+       for (unsigned k = 0; k < n; k++) {
+          if (out[k].handle == found->handle) {
+@@ -1714,7 +1759,7 @@
+       bool inside = false;
+       NativeAdrenoAbiSubmitBuffer scoped_imports[DARWIN_SCOPED_IMPORT_MAX];
+       unsigned scoped_count = 0;
+-      const bool use_scoped = darwin_resolve_scoped_submit(dev, scoped_imports, &scoped_count) &&
++      const bool use_scoped = darwin_resolve_scoped_submit(dev, submit->host_scope, scoped_imports, &scoped_count) &&
+                               scoped_count < (unsigned)NativeAdrenoAbiMaxBuffers;
+       const unsigned max_ibs = use_scoped ? ((unsigned)NativeAdrenoAbiMaxBuffers - scoped_count)
+                                           : (unsigned)NativeAdrenoAbiMaxBuffers;

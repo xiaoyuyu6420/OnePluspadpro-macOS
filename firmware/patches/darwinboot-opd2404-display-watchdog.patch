@@ -1,0 +1,60 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -21,6 +21,9 @@
+ #include "MemoryWindow.h"
+ #include "LoaderInputs.h"
+ #include "PadHandoffWatchdog.h"
++#if PAD_KEEP_FIRMWARE_DISPLAY && PAD_PROBE_HANDOFF_WATCHDOG == 1
++#include <Library/ArmSmcLib.h>
++#endif
+ 
+ #define WINDOW_SIZE  SIZE_256MB
+ // OPD2404 XNU boots with 16 KiB pages and 32 MiB L2 block descriptors.
+@@ -63,6 +66,24 @@
+ UINT64 EFIAPI DarwinCurrentEl (VOID);
+ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
+ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
++
++STATIC VOID
++FlushHandoffMemory (UINT64 Memory, UINT64 Size)
++{
++#if PAD_KEEP_FIRMWARE_DISPLAY && PAD_PROBE_HANDOFF_WATCHDOG == 1
++  // A live panel continues scanning during the full RAM aperture flush.
++  ArmCallSmc3 (0x86000007, NULL, NULL, NULL);
++  while (Size != 0) {
++    UINT64 Chunk = MIN (Size, SIZE_128MB);
++    DarwinFlush (Memory, Chunk);
++    ArmCallSmc3 (0x86000007, NULL, NULL, NULL);
++    Memory += Chunk;
++    Size -= Chunk;
++  }
++#else
++  DarwinFlush (Memory, Size);
++#endif
++}
+ 
+ #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
+ 
+@@ -1214,10 +1235,10 @@
+       // range is not touched: the firmware may not even map it.
+       Cursor = Address + HeadSize;
+       for (Index = 0; Index < ExcludedCount; Index++) {
+-        if (DarwinRangeBase (Excluded, Index) > Cursor) { DarwinFlush (Cursor, DarwinRangeBase (Excluded, Index) - Cursor); }
++        if (DarwinRangeBase (Excluded, Index) > Cursor) { FlushHandoffMemory (Cursor, DarwinRangeBase (Excluded, Index) - Cursor); }
+         Cursor = DarwinRangeBase (Excluded, Index) + DarwinRangeSize (Excluded, Index);
+       }
+-      if (Address + WindowSize > Cursor) { DarwinFlush (Cursor, Address + WindowSize - Cursor); }
++      if (Address + WindowSize > Cursor) { FlushHandoffMemory (Cursor, Address + WindowSize - Cursor); }
+       DarwinEnter (ArgsAddress, EntryAddress, Address, HeadSize, Video[0], Video[2] * Video[4]);
+       CpuDeadLoop ();
+     }
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -22,6 +22,7 @@
+   UniXNUPkg/UniXNUPkg.dec
+ 
+ [LibraryClasses]
++  ArmSmcLib
+   BaseLib
+   BaseMemoryLib
+   DebugLib

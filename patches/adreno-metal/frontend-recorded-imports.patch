@@ -1,0 +1,128 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -63,36 +63,28 @@
+ static bool (*gFrameTransport)(uint32_t,const void *,uint32_t);
+ static std::atomic<uint64_t> gFrameNumber{0};
+ 
++static std::atomic<bool> gOpaqueGpuAddresses{false};
+ struct TurnipHooks {
+  void (*setHostImportPermissions)(uint32_t);
+- void (*beginScopedSubmit)(const void *const *,const uint32_t *,uint32_t);
+- void (*endScopedSubmit)(void);
++ NmbRecordedImports setRecordedImports;
++ void (*disableRecordedImports)(void);
+ };
+ static TurnipHooks resolveTurnipHooks() {
+  static std::mutex lock;
+  static TurnipHooks cached{};
+- static bool resolved=false;
+- if(__atomic_load_n(&resolved,__ATOMIC_ACQUIRE))return cached;
++ static std::atomic<bool> resolved{false};
++ if(resolved.load(std::memory_order_acquire))return cached;
+  std::lock_guard<std::mutex> guard(lock);
+- if(resolved)return cached;
+- void *library=nullptr;
+- if(!gLoaderPath.empty())library=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
+- if(!library) {
+-  for(uint32_t i=0,n=_dyld_image_count();i<n;++i) {
+-   const char *name=_dyld_get_image_name(i);
+-   if(name && strstr(name,"libvulkan_freedreno.dylib")) {
+-    library=dlopen(name,RTLD_LAZY|RTLD_NOLOAD);
+-    if(library)break;
+-   }
+-  }
+- }
+- if(!library)library=RTLD_DEFAULT;
++ if(resolved.load(std::memory_order_relaxed))return cached;
++ if(gLoaderPath.empty())return {};
++ void *library=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
++ if(!library)return {};
+  TurnipHooks found{};
+  found.setHostImportPermissions=(void (*)(uint32_t))dlsym(library,"tu_darwin_set_host_import_permissions");
+- found.beginScopedSubmit=(void (*)(const void *const *,const uint32_t *,uint32_t))dlsym(library,"tu_darwin_begin_scoped_submit");
+- found.endScopedSubmit=(void (*)(void))dlsym(library,"tu_darwin_end_scoped_submit");
++ found.setRecordedImports=(NmbRecordedImports)dlsym(library,"tu_darwin_set_recorded_imports");
++ found.disableRecordedImports=(void (*)(void))dlsym(library,"tu_darwin_disable_recorded_imports");
+  cached=found;
+- if(library!=RTLD_DEFAULT || found.beginScopedSubmit)__atomic_store_n(&resolved,true,__ATOMIC_RELEASE);
++ resolved.store(true,std::memory_order_release);
+  return cached;
+ }
+ // The kernel trace (gpu-trace=1) takes only the identities of the render, encode and completion threads, which the kernel's
+@@ -1148,7 +1140,14 @@
+ - (BOOL)purgeHold:(BOOL)hold {if(hold)return nmb_buffer_hold(_handle);nmb_buffer_unhold(_handle);return NO;}
+ - (NSUInteger)length {return nmb_buffer_length(_handle);}
+ - (void *)contents {return nmb_buffer_contents(_handle);}
+-- (uint64_t)gpuAddress {return nmb_buffer_gpu_address(_handle);}
++- (uint64_t)gpuAddress {
++ const uint64_t address=nmb_buffer_gpu_address(_handle);
++ if(address && !gOpaqueGpuAddresses.exchange(true)){
++  const auto hooks=resolveTurnipHooks();
++  if(hooks.disableRecordedImports)hooks.disableRecordedImports();
++ }
++ return address;
++}
+ - (MTLResourceOptions)resourceOptions {return _options;}
+ - (MTLStorageMode)storageMode {return (MTLStorageMode)((_options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
+ - (MTLCPUCacheMode)cpuCacheMode {return (MTLCPUCacheMode)((_options&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift);}
+@@ -2787,7 +2786,7 @@
+  const std::array<uint64_t,3> g={group.width,group.height,group.depth};
+  ENCODE([self check:nmb_compute_dispatch_indirect(self.handle,[(NBBuffer *)buffer handle],offset,g.data()) what:"indirect dispatch"]);
+ }
+-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {(void)r;(void)u;}
++- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {(void)r;(void)u; NBCommandBuffer *owner=self.commandBuffer;if(owner)owner->unscopedHostAccess=true;}
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
+ @end
+ 
+@@ -3061,7 +3060,7 @@
+  if(!ci || !ib){[self.commandBuffer refuse:@"nil control point index or indirect buffer"];return;}
+  [self patches:n start:0 count:0 patchIndex:pi offset:po points:ci offset:co instances:0 base:0 indirect:ib offset:io];
+ }
+-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {(void)r;(void)u;(void)s;}
++- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {(void)r;(void)u;(void)s; NBCommandBuffer *owner=self.commandBuffer;if(owner)owner->unscopedHostAccess=true;}
+ - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:true];}
+ - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}
+ @end
+@@ -3453,7 +3452,8 @@
+   if(buffer.wrapped)[self noteHostAddress:buffer.wrapped mode:3u];
+  } else if([resource isKindOfClass:[NBTexture class]]) {
+   NBTexture *texture=(NBTexture *)resource;
+-  if(!texture.surface && texture.buffer.wrapped)[self noteHostAddress:texture.buffer.wrapped mode:3u];
++  if(texture.surface)[self noteHostAddress:IOSurfaceGetBaseAddress(texture.surface) mode:3u];
++  else if(texture.buffer.wrapped)[self noteHostAddress:texture.buffer.wrapped mode:3u];
+  }
+ }
+ // The resources go: the command buffer completed, was refused, or was released without a commit.
+@@ -3844,25 +3844,22 @@
+   if(capture && dumpAtPassEnd()){self.dumpAppIndex=appIndex;dumpReadback(self,appIndex);}
+   frontStage(traceNumber,self.commitIndex,6);
+   const TurnipHooks hooks=resolveTurnipHooks();
+-  bool scopedActive=false;
+-  std::vector<const void *> scopedPtrs;
++  std::vector<uintptr_t> scopedPtrs;
+   std::vector<uint32_t> scopedModes;
+-  if(!self->unscopedHostAccess && hooks.beginScopedSubmit && hooks.endScopedSubmit) {
++  if(gOpaqueGpuAddresses.load() && hooks.disableRecordedImports)hooks.disableRecordedImports();
++  else if(!self->unscopedHostAccess && hooks.setRecordedImports && hooks.disableRecordedImports) {
+    scopedPtrs.reserve(self->hostAccess.size());
+    scopedModes.reserve(self->hostAccess.size());
+    for(const auto &kv:self->hostAccess) {
+-    scopedPtrs.push_back((const void *)kv.first);
++    scopedPtrs.push_back(kv.first);
+     scopedModes.push_back(kv.second);
+    }
+-   hooks.beginScopedSubmit(scopedPtrs.empty()?nullptr:scopedPtrs.data(),
+-                           scopedModes.empty()?nullptr:scopedModes.data(),
+-                           (uint32_t)scopedPtrs.size());
+-   scopedActive=true;
++   nmb_command_buffer_recorded_imports(_handle,hooks.setRecordedImports,scopedPtrs.data(),
++                                       scopedModes.data(),(uint32_t)scopedPtrs.size());
+   }
+   const bool committed=nmb_command_buffer_on_completed(_handle,completed,context) &&
+                        nmb_command_buffer_on_scheduled(_handle,scheduled,context) &&
+                        nmb_command_buffer_commit(_handle);
+-  if(scopedActive)hooks.endScopedSubmit();
+   if(committed) {
+    frontStage(traceNumber,self.commitIndex,7);
+    self.submitted=YES;

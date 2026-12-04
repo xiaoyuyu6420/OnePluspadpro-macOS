@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x00010019
+  BASE_NAME = PadRamDiskBootManagerLib
+  FILE_GUID = 3A09FB2D-E586-4C94-B24D-7D59A313E8AB
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS = DeviceBootManagerLib|DXE_DRIVER
+
+[Sources]
+  PadRamDiskBootManager.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MsCorePkg/MsCorePkg.dec
+
+[LibraryClasses]
+  UefiBootManagerLib

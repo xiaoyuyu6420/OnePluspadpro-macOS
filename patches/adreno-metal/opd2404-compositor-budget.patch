@@ -1,0 +1,12 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4777,6 +4777,9 @@
+  // A process's cache budget is a quarter of the RAM exposed by the selected board.
+  uint64_t bytes=0;size_t size=sizeof bytes;
+  if(sysctlbyname("hw.memsize",&bytes,&size,nullptr,0))return 256ull<<20;
++ // On caihong the render server shares system RAM with its locked texture imports.
++ // This guides its discretionary caches; live textures keep their normal lifetime.
++ if(isRenderServer())return (NSUInteger)std::min<uint64_t>(bytes/32,512ull<<20);
+  return (NSUInteger)std::min<uint64_t>(bytes/4,2ull<<30);
+ }
+ - (id<MTLCommandQueue>)newCommandQueue {

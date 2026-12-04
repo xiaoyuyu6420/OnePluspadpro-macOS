@@ -1,0 +1,43 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2597,6 +2597,9 @@
+ // Which pipeline formats draw into which pass targets (telemetry DF rows): a pass key (colour 0 format, load action, a surface, a big target)
+ // with the bound pipeline's colour 0 format, counted at each pipeline bind. A state format that is not its target's is the case plain Metal
+ // stores with the target's byte order (BGRA8 exchanges bytes 0 and 2).
++// Native-size BGRA8 IOSurfaces on caihong. Count the descriptor's initial load
++// action once per encoder. Store actions can still change before endEncoding.
++static std::atomic<uint64_t> caihongSurfaceLoads[4] = {};
+ static std::mutex gPassFormatLock;
+ static struct {uint64_t key,n;} gPassFormatRows[32];
+ static unsigned gPassFormatCount;
+@@ -3734,6 +3737,13 @@
+    encoder->_targetW=(uint32_t)t0.width;encoder->_targetH=(uint32_t)t0.height;
+    encoder->_scissor[0]=encoder->_scissor[1]=0;encoder->_scissor[2]=encoder->_targetW;encoder->_scissor[3]=encoder->_targetH;
+   }
++  if (big && t0.pixelFormat == MTLPixelFormatBGRA8Unorm &&
++      ((t0.width == 3000 && t0.height == 2120) || (t0.width == 2120 && t0.height == 3000)) &&
++      [(id)t0 isKindOfClass:[NBTexture class]] && ((NBTexture *)t0).surface &&
++      pass.colors[0].level == 0 && pass.colors[0].slice == 0) {
++   const uint64_t load = pass.colors[0].load;
++   caihongSurfaceLoads[load < 3 ? load : 3].fetch_add(1, std::memory_order_relaxed);
++  }
+   ((NBRenderEncoder *)made).passKey=(t0?(uint64_t)t0.pixelFormat:0)|((uint64_t)d.colorAttachments[0].loadAction<<16)|
+    (uint64_t)([(id)t0 isKindOfClass:[NBTexture class]] && ((NBTexture *)t0).surface?1:0)<<18|big<<19;
+  }
+@@ -5447,6 +5457,15 @@
+   static uint64_t last[8];
+   uint64_t c[8]={};
+   if(!nmb_device_flow_counts(gDevice,c) || !memcmp(c,last,sizeof c))return;
++  static uint64_t previousLoads[4] = {};
++  uint64_t loads[4];
++  for (unsigned i = 0; i < 4; ++i) loads[i] = caihongSurfaceLoads[i].load(std::memory_order_relaxed);
++  if (memcmp(loads, previousLoads, sizeof loads) != 0) {
++   os_log(OS_LOG_DEFAULT, "Caihong BGRA surface passes dontcare=%llu load=%llu clear=%llu other=%llu",
++          (unsigned long long)loads[0], (unsigned long long)loads[1],
++          (unsigned long long)loads[2], (unsigned long long)loads[3]);
++   memcpy(previousLoads, loads, sizeof loads);
++  }
+   memcpy(last,c,sizeof c);
+   os_log(OS_LOG_DEFAULT,"FL flow=%d w %llu/%llu/%llu %lluK cm %llu/%llu lw %llu le %llu",on,(unsigned long long)c[0],(unsigned long long)c[1],
+    (unsigned long long)c[2],(unsigned long long)(c[3]>>10),(unsigned long long)c[4],(unsigned long long)c[5],(unsigned long long)c[6],(unsigned long long)c[7]);

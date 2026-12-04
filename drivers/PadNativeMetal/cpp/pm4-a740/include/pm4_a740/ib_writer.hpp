@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: MIT
+// Contract 3: Bounds-checked, auto-segmenting Adreno 740 IB writer.
+// Zero raw pointer writes; splits only at legal pass boundaries and explicitly
+// restores cross-IB hardware state + barrier.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "native_metal/command_batch.h"
+#include "native_metal/fence_contract.h"
+#include "native_metal/resource_contract.h"
+#include "pm4_a740/gmem_a740.h"
+#include "pm4_a740/mesa_a740_regs.hpp"
+
+namespace nm::pm4 {
+
+struct IbLimits {
+    uint32_t max_dwords_per_ib = 16384;
+    uint32_t max_bo_refs_per_ib = 256;
+    uint32_t max_relocs_per_ib = 1024;
+    uint32_t max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
+    bool emit_ib1_preamble = true;
+    uint32_t chip_id = NM_ADRENO740_CHIP_ID;
+};
+
+// Optional 64-byte POD compute shader reflection payload passed via
+// NM_CMD_BIND_COMPUTE_PIPELINE payload_offset/payload_bytes.
+struct NmComputePipelineReflection {
+    uint32_t instrlen;             // Instruction length in 128B (16-instr) blocks
+    uint32_t shared_size_bytes;    // Shared memory bytes (converted to 1 KiB blocks)
+    uint32_t threadsize_mode;      // 0 = THREAD64, 1 = THREAD128
+    uint32_t flags;                // bit0=early_preamble, bit1..4=bindless(tex/samp/uav/ubo), bit5=wg_z_first, bit6=wi_tiled, bit7=pvt_per_wave
+    uint32_t local_id_regid;       // regid (0xFC = disabled)
+    uint32_t linear_local_id_regid;// regid (0xFC = disabled)
+    uint32_t wgid_constid;         // const regid (0xFC = disabled)
+    uint32_t wgsize_constid;       // const regid (0xFC = disabled)
+    uint32_t wgoffset_constid;     // const regid (0xFC = disabled)
+    uint32_t wg_tile_width;        // WGTILEWIDTH (default 4)
+    uint32_t wg_tile_height;       // WGTILEHEIGHT (default 4)
+    uint32_t ntex_nsamp_nuav;      // ntex | (nsamp << 8) | (nuav << 16)
+    uint64_t pvtmem_va;            // Private scratch VA (0 if unused)
+    uint32_t pvtmem_size_per_item; // Bytes per item (512B aligned)
+    uint32_t pvtmem_hw_stack_size; // HW stack size per thread
+    uint32_t pvtmem_total_size;    // Total private mem bytes (4KiB aligned)
+    uint32_t pvtmem_stack_offset;  // Stack offset bytes (2KiB aligned)
+};
+static_assert(sizeof(NmComputePipelineReflection) == 72, "NmComputePipelineReflection layout");
+
+constexpr uint32_t NM_CS_REFLECT_EARLY_PREAMBLE = 1u << 0;
+constexpr uint32_t NM_CS_REFLECT_BINDLESS_TEX   = 1u << 1;
+constexpr uint32_t NM_CS_REFLECT_BINDLESS_SAMP  = 1u << 2;
+constexpr uint32_t NM_CS_REFLECT_BINDLESS_UAV   = 1u << 3;
+constexpr uint32_t NM_CS_REFLECT_BINDLESS_UBO   = 1u << 4;
+constexpr uint32_t NM_CS_REFLECT_WG_Z_FIRST     = 1u << 5;
+constexpr uint32_t NM_CS_REFLECT_WI_TILED       = 1u << 6;
+constexpr uint32_t NM_CS_REFLECT_PVT_PER_WAVE   = 1u << 7;
+
+struct PersistentComputeState {
+    bool valid = false;
+    uint64_t shader_va = 0;
+    uint32_t constlen_vec4s = 0;
+    uint32_t full_regs = 0;
+    uint32_t half_regs = 0;
+    uint32_t branchstack = 0;
+    uint32_t instrlen = 1;
+    uint32_t shared_size_blocks = 1; // 5-bit encoded SP_CS_CNTL_1.SHARED_SIZE: (N+1)*1 KiB (1 = 2 KiB, 31 = 32 KiB)
+    bool thread128 = true;
+    bool early_preamble = false;
+    bool bindless_tex = false;
+    bool bindless_samp = false;
+    bool bindless_uav = true;
+    bool bindless_ubo = false;
+    bool wg_rast_z_first = false;
+    bool workitem_rast_tiled = false;
+    bool pvtmem_per_wave = true;
+    uint32_t local_id_regid = 0xFC;
+    uint32_t linear_local_id_regid = 0xFC;
+    uint32_t wgid_constid = 0xFC;
+    uint32_t wgsize_constid = 0xFC;
+    uint32_t wgoffset_constid = 0xFC;
+    uint32_t wg_tile_width = 4;
+    uint32_t wg_tile_height = 4;
+    uint32_t ntex = 0;
+    uint32_t nsamp = 0;
+    uint32_t nuav = 0;
+    uint64_t pvtmem_va = 0;
+    uint32_t pvtmem_size_per_item = 0;
+    uint32_t pvtmem_hw_stack_size = 0;
+    uint32_t pvtmem_total_size = 0;
+    uint32_t pvtmem_stack_offset = 0;
+    NmResourceToken shader_token{};
+    uint64_t bindless_va[8] = {};
+    NmResourceToken bindless_tokens[8] = {};
+};
+
+struct SegmentedBatch {
+    std::vector<uint32_t> words;
+    std::vector<NmIbSegmentDesc> segments;
+    std::vector<NmResourceToken> bo_refs;
+    std::vector<NmRelocEntry> relocs;
+    std::vector<NmFenceDependency> fences;
+};
+
+class IbWriter {
+public:
+    explicit IbWriter(IbLimits limits = IbLimits{});
+
+    // Begin/End pass tracking for Contract 3 unsplittable-pass enforcement.
+    NmEmitStatus begin_pass(uint32_t pass_id, bool unsplittable);
+    NmEmitStatus end_pass(uint32_t pass_id);
+    [[nodiscard]] bool in_pass() const { return active_pass_id_ != 0; }
+    [[nodiscard]] bool in_unsplittable_pass() const { return active_pass_id_ != 0 && pass_unsplittable_; }
+
+    // Pre-emission budget check. At a legal split point (not in a pass), closes the
+    // current IB segment, opens a new one, emits pre-barrier and restores persistent state.
+    // Inside a pass that exceeds limits, returns NM_EMIT_ERR_UNSPLITTABLE_PASS (never degrades).
+    NmEmitStatus ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo_refs,
+                               uint32_t new_relocs, uint32_t segment_kind_flag);
+
+    // Legal pass-boundary pre-split: if the current open segment already holds earlier work
+    // and cannot fit an upcoming render pass, flush to a fresh segment BEFORE begin_pass().
+    NmEmitStatus prepare_segment_for_pass(uint32_t est_dwords, uint32_t new_bo_refs,
+                                          uint32_t pass_relocs, uint32_t segment_kind_flag);
+
+    // Query whether a BO token is already deduplicated on the current open segment.
+    [[nodiscard]] bool has_bo_ref(const NmResourceToken &token) const;
+
+    // Record BO reference & reloc on current segment (deduplicating BO tokens per segment).
+    NmEmitStatus add_bo_ref(const NmResourceToken &token);
+    NmEmitStatus add_reloc(const NmRelocEntry &reloc);
+    void add_fence(const NmFenceDependency &fence);
+
+    // Update cached persistent compute pipeline & bindless state (re-emitted automatically across IB splits).
+    void set_compute_state(const PersistentComputeState &state);
+    void set_compute_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token);
+    [[nodiscard]] const PersistentComputeState &compute_state() const { return compute_state_; }
+    [[nodiscard]] uint32_t segment_count() const { return static_cast<uint32_t>(batch_.segments.size()); }
+
+    // Safe packet emission helpers (all bounds-checked against current segment budget).
+    NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count);
+    NmEmitStatus emit_reg32(struct fd_reg_pair reg);
+    NmEmitStatus emit_reg64(struct fd_reg_pair reg_lo, uint64_t value);
+    NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count);
+    NmEmitStatus emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
+    NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
+    NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count);
+
+    // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
+    NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
+
+    // Emit lightweight SYSMEM RB-color -> TPL1 framebuffer-fetch barrier:
+    // CCU_CLEAN_COLOR + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE + CACHE_INVALIDATE7
+    // (keeps CCU color/depth lines hot without CCU_INVALIDATE or CACHE_CLEAN).
+    NmEmitStatus emit_a740_fb_fetch_barrier();
+
+    // Emit mandatory Adreno 740/750 static non-context + context init
+    // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
+    NmEmitStatus ensure_a740_3d_static_init();
+    [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
+    [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
+    [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+
+    // Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true) VPC/PC attr-buf GMEM configuration
+    // (Mesa 85fda3b36405 tu_cmd_buffer.cc:598-621, fd6_gmem_cache.h:97-105). No-op on A740.
+    NmEmitStatus emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads = false);
+
+    // Emit compute pipeline state registers using A740 CP_CONTEXT_REG_BUNCH.
+    NmEmitStatus emit_compute_pipeline_state(const PersistentComputeState &state);
+
+    // Finalize current segment and move out completed SegmentedBatch.
+    NmEmitStatus finish(SegmentedBatch &out);
+
+private:
+    static constexpr uint32_t kPostBarrierReserveDwords = 6;
+    static constexpr uint32_t kIb1PreambleDwords = 384;
+    static constexpr uint32_t kStateRestoreReserveDwords = 480;
+
+    NmEmitStatus open_segment(bool is_continuation);
+    NmEmitStatus close_current_segment(bool emit_post_barrier);
+    NmEmitStatus push_word(uint32_t word);
+    uint32_t current_segment_dwords() const;
+    uint32_t current_segment_bo_refs() const;
+    uint32_t current_segment_relocs() const;
+
+    IbLimits limits_;
+    SegmentedBatch batch_;
+    bool segment_open_ = false;
+    bool hw_3d_init_emitted_ = false;
+    uint32_t active_pass_id_ = 0;
+    bool pass_unsplittable_ = false;
+    PersistentComputeState compute_state_{};
+};
+
+// Top-level batch emitter (Contract 2 -> Contract 3).
+NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
+                                uint64_t expected_as_generation, const IbLimits &limits,
+                                SegmentedBatch &out);
+
+// Phase 3 Layer 1 + Layer 5 + Layer 7: Sysmem 3D graphics emission helpers (sysmem_3d.cpp),
+// register-for-register cross-checked against golden A740 captures 07_api_boundary__pid2909__sub1/sub3
+// and 02_window_drag__pid487__sub1 (Multi-MRT).
+NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl,
+                                           const NmRenderPassAttachmentDesc *resolve_color0 = nullptr);
+NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderPassBeginPayload &pl,
+                                               const NmRenderPassAttachmentDesc *resolve_colors,
+                                               uint32_t resolve_mask);
+NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer);
+NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
+                                      const NmRenderPassAttachmentDesc &src_msaa,
+                                      const NmRenderPassAttachmentDesc &dst_1x,
+                                      uint32_t render_w, uint32_t render_h,
+                                      uint32_t sample_count);
+
+// Dynamic render-encoder state category bitmask for emit_metal_default_dynamic_state()
+// and per-tile GMEM dynamic state reset (avoids re-emitting untouched categories on tiles k >= 1).
+constexpr uint32_t NM_DYN_RESET_DEPTH_STENCIL = 1u << 0; // 12 dwords
+constexpr uint32_t NM_DYN_RESET_BLEND_COLOR   = 1u << 1; //  5 dwords
+constexpr uint32_t NM_DYN_RESET_DEPTH_BIAS    = 1u << 2; // 10 dwords
+constexpr uint32_t NM_DYN_RESET_VIEWPORT      = 1u << 3; // 30 dwords
+constexpr uint32_t NM_DYN_RESET_FS_PREFETCH   = 1u << 4; //  2 dwords
+constexpr uint32_t NM_DYN_RESET_PRIM_RESTART  = 1u << 5; //  4 dwords
+constexpr uint32_t NM_DYN_RESET_ALL           = 0x3Fu;   // 63 dwords
+
+// Phase 3 Layer 2 + Layer 5 + Layer 7: A740 GMEM Binning & Resolve emission helpers (gmem_a740.cpp),
+// cross-checked against Mesa 85fda3b36405 and golden capture 05_ycbcr_video__pid661__sub1.
+NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+                                     const NmRenderPassBeginPayload &rp,
+                                     const NmA740GmemTilePlan &plan);
+NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                  const NmRenderPassBeginPayload &rp,
+                                  const NmA740GmemTilePlan &plan,
+                                  uint32_t tx,
+                                  uint32_t ty,
+                                  uint32_t dynamic_reset_mask = NM_DYN_RESET_ALL);
+NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
+                                const NmRenderPassBeginPayload &rp,
+                                const NmA740GmemTilePlan &plan,
+                                const NmRenderPassAttachmentDesc *resolve_color0 = nullptr);
+NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+                                    const NmRenderPassBeginPayload &rp,
+                                    const NmA740GmemTilePlan &plan,
+                                    const NmRenderPassAttachmentDesc *resolve_colors,
+                                    uint32_t resolve_mask);
+NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
+NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
+                                        const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+                                        const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+                                        const NmRenderPipelineExt2Payload *ext2 = nullptr);
+NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
+NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
+                                           uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
+NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
+NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
+NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+                                   float clamp, uint32_t depth_clip_clamp, uint32_t flags,
+                                   uint32_t fallback_cull_mode, bool fallback_front_cw);
+NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);
+NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_w, uint32_t render_h,
+                                              uint32_t reset_mask = NM_DYN_RESET_ALL);
+NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t dst_off_vec4s,
+                                     const uint8_t *data, uint32_t byte_len);
+NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va);
+NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va);
+NmEmitStatus emit_shader_ubo_state(IbWriter &writer, uint32_t stage, uint32_t ubo_idx,
+                                   uint64_t va, uint64_t size_bytes);
+NmEmitStatus emit_fs_prefetch_state(IbWriter &writer, const NmFsPrefetchPayload &pl);
+
+// Optional 8-byte payload flags for NM_CMD_DRAW_INDEXED_PRIMITIVES[_INDIRECT] SPI overrides.
+// When payload_bytes == 0 (default Metal behavior), primitive restart is ENABLED with
+// index 0xFFFF (UInt16) or 0xFFFFFFFF (UInt32).
+constexpr uint32_t NM_PRIM_RESTART_FLAG_DISABLE      = 1u << 0;
+constexpr uint32_t NM_PRIM_RESTART_FLAG_CUSTOM_INDEX = 1u << 1;
+
+NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t vertex_start,
+                                  uint32_t vertex_count, uint32_t instance_count,
+                                  uint32_t base_instance, uint32_t vs_dp_offset_vec4 = 0,
+                                  uint32_t vs_dp_dwords = 0);
+NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, uint64_t idx_va,
+                                          uint32_t index_type, uint32_t index_count,
+                                          uint32_t instance_count, int32_t vertex_offset,
+                                          uint32_t base_instance, uint64_t idx_bytes,
+                                          uint32_t vs_dp_offset_vec4 = 0,
+                                          uint32_t vs_dp_dwords = 0,
+                                          bool prim_restart_enable = true,
+                                          bool has_custom_restart_index = false,
+                                          uint32_t custom_restart_index = 0);
+NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                           uint64_t indirect_va, uint32_t draw_count,
+                                           uint32_t stride, uint32_t vs_dp_dst_off = 0);
+NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                                   uint64_t idx_va, uint32_t index_type,
+                                                   uint32_t max_indices, uint64_t indirect_va,
+                                                   uint32_t draw_count, uint32_t stride,
+                                                   uint32_t vs_dp_dst_off = 0,
+                                                   bool prim_restart_enable = true,
+                                                   bool has_custom_restart_index = false,
+                                                   uint32_t custom_restart_index = 0);
+
+// Serialize a SegmentedBatch to a standard Mesa .rd file (chip_id = 0x43050a01)
+// so every unit test can cross-check emitted PM4 with cffdump.
+NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
+                                             uint64_t base_ib_va,
+                                             std::vector<uint8_t> &rd_out);
+
+} // namespace nm::pm4

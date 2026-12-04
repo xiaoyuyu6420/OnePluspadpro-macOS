@@ -1,0 +1,24 @@
+# OPD2404 / SM8650. Native 16 KiB CPU pages.
+# The selected machine header consumes this selector in both C and assembly.
+CONFIG_XNU_EXTRA_CFLAGS="-DXNU_BOARD_OPD2404=1 -fptrauth-function-pointer-type-discrimination -Xclang -fptrauth-block-descriptor-pointers -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_SOURCE_PTHREAD=y
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_NATIVE_ARCH_TIMER=y
+CONFIG_XNU_NATIVE_PAN=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+# Native 16 KiB uses the original VM map, commpage and signature granules.
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=n
+# Enable each peripheral only after its board inputs and macOS ABI are ready.
+CONFIG_XNU_NATIVE_ADRENO=n
+CONFIG_XNU_NATIVE_UFS=n
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+CONFIG_XNU_NATIVE_RAM_BLOCK=n
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
+CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
+CONFIG_XNU_SHENG_PMGR=n
+CONFIG_XNU_BOOT_PROGRESS=n
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/opd2404-kernel/libPadKernelSupport.a"

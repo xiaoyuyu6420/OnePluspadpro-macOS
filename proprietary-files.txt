@@ -1,0 +1,34 @@
+# Private stock inputs from this OPD2404, active slot a. Do not redistribute.
+# UEFI build: BOOT.MXF.2.1-01933-LANAI-1.78403.39
+# /dev/block/by-name/uefi_a (5242880 bytes)
+# sha256 48d9af01ab249c2b366996432f758a1b4444bdd1cbe2fa4c50a989db0f70a1bb
+# Selected EFI sections, GUIDs and hashes: evidence/firmware-inputs.json
+# DTB selection and hashes: evidence/stock-boot-inputs.json, evidence/firmware-dtb.json
+# Import with scripts/import_pad_firmware.py; preserve each original payload.
+# NT36532 firmware embedded in this tablet's original enabled FDT node:
+# /soc/qcom,qupv3_1_geni_se@ac0000/spi@a90000/nt36532@0:firmware-data-0
+# 249856 bytes; sha256 fc6f5124d7f571f1090731b77fff0dcaf0abacbc2249b0dfa4891578919b1788
+# scripts/prepare_pad_touch_inputs.py extracts it to the ignored firmware cache.
+# Normal Android touchscreen firmware selected after the early FDT fallback:
+# /odm/firmware/tp/23926/FW_NT36532_HUAXING.img (250064 bytes)
+# sha256 3e7ce017a2f8353f212a380eaa5d072135ba4e54a6690686a9aa3f7d37a751e1
+# Local input .cache/firmware/novatek/opd2404-huaxing-nt36532.img
+# Package and controller payload digests are recorded in evidence/opd2404-touch-transport.json.
+# The captured live and selected DTB/DTBO composition contain identical bytes.
+
+# Adreno750v2 firmware from the bound OPD2404. The captures stay in out/gpu-a750-inputs.
+# scripts/prepare_pad_a750_inputs.py checks these files against the tablet's SHA-256 readback.
+# /vendor/firmware/gen70900_aqe.fw (33176 bytes)
+# sha256 25237c161d727b8ea92b4beb837a31651b44ea78bfc34d95672af8f346a45825
+# /vendor/firmware/gen70900_sqe.fw (85364 bytes)
+# sha256 f756bafe5f69a87161c7c53385386374a791861a574c244e845baba677993842
+# /vendor/firmware/gmu_gen70900.bin (78588 bytes)
+# sha256 9685f62c42543befcaee68d25355e16bf55cdb0d573bddcc9f6633f59eec3f72
+# /vendor/firmware/gen70900_zap.mbn (12088 bytes)
+# sha256 58cecde3fc126ed4ee6c4874ff84bb514854ced2807118ea4ccb452e77db13fb
+# /vendor_dlkm/lib/modules/msm_kgsl.ko (3300176 bytes)
+# sha256 8f7869de784e2a5fe0f07567171b81f278e5fc5a7d7502ae3f90356050dc03ec
+
+# Video (IRIS33, extracted from this tablet by serial).
+# /vendor/firmware/vpu33_4v.mbn (2339528 bytes)
+# sha256 87d9f9eb6b0ec74815f89aba9050b4be33de713416e8ce136e733e17b2cc18c6

@@ -1,0 +1,32 @@
+Export macOS 27 (Darwin 26) IOKit symbol gIOPlatformRootUnmountActionKey
+required by AppleSEPManager when linking AppleCredentialManager.
+
+--- a/iokit/Kernel/IOPlatformActions.cpp
++++ b/iokit/Kernel/IOPlatformActions.cpp
+@@ -76,6 +76,7 @@ const OSSymbol *                gIOPlatformQuiesceActionKey;
+ const OSSymbol *                gIOPlatformActiveActionKey;
+ const OSSymbol *                gIOPlatformHaltRestartActionKey;
+ const OSSymbol *                gIOPlatformPanicActionKey;
++const OSSymbol *                gIOPlatformRootUnmountActionKey;
+ 
+ static queue_head_t             gActionQueues[kQueueCount];
+ static const OSSymbol *         gActionSymbols[kQueueCount];
+@@ -236,6 +237,8 @@ IOPlatformActionsInitialize(void)
+ 	            = OSSymbol::withCStringNoCopy(kIOPlatformHaltRestartActionKey);
+ 	gIOPlatformPanicActionKey = gActionSymbols[kQueuePanic]
+ 	            = OSSymbol::withCStringNoCopy(kIOPlatformPanicActionKey);
++	gIOPlatformRootUnmountActionKey
++	            = OSSymbol::withCStringNoCopy("IOPlatformRootUnmountAction");
+ }
+ 
+ static kern_return_t
+--- a/config/IOKit.exports
++++ b/config/IOKit.exports
+@@ -1991,6 +1991,7 @@ _gIOPlatformActiveActionKey
+ _gIOPlatformHaltRestartActionKey
+ _gIOPlatformPanicActionKey
+ _gIOPlatformQuiesceActionKey
++_gIOPlatformRootUnmountActionKey
+ _gIOPlatformSleepActionKey
+ _gIOPlatformWakeActionKey
+ _gIOPowerPlane

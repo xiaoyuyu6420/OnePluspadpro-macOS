@@ -1,0 +1,52 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2347,6 +2347,9 @@
+  static constexpr size_t rounded(size_t n) {return (n+kAlign-1)&~(kAlign-1);}
+  std::vector<Chunk> chunks;
+  size_t at=0;
++ // setBytes payloads stay valid across chunk growth until all closures have run.
++ std::vector<Chunk> argumentChunks;
++ size_t argumentAt=0;
+ public:
+  uint64_t serial=0,enqueuedUs=0;
+  size_t count=0;
+@@ -2367,15 +2370,21 @@
+  }
+  const uint8_t *copyBytes(const void *src,size_t len) {
+   if(!src || !len)return nullptr;
+-  const size_t need=rounded(len);
+-  while(at<chunks.size() && chunks[at].used+need>chunks[at].capacity)at++;
+-  if(at==chunks.size()) {
+-   Chunk chunk;chunk.capacity=std::max(kChunk,need);chunk.bytes.reset(new uint8_t[chunk.capacity]);
+-   chunks.push_back(std::move(chunk));
+-  }
+-  Chunk &chunk=chunks[at];
+-  uint8_t *dst=chunk.bytes.get()+chunk.used;chunk.used+=need;
++  while(argumentAt<argumentChunks.size()) {
++   const Chunk &chunk=argumentChunks[argumentAt];
++   if(len<=chunk.capacity-chunk.used)break;
++   ++argumentAt;
++  }
++  if(argumentAt==argumentChunks.size()) {
++   Chunk chunk;chunk.capacity=std::max(kChunk,len);chunk.bytes.reset(new uint8_t[chunk.capacity]);
++   argumentChunks.push_back(std::move(chunk));
++  }
++  Chunk &chunk=argumentChunks[argumentAt];
++  uint8_t *dst=chunk.bytes.get()+chunk.used;
+   memcpy(dst,src,len);
++  // Keep the next payload aligned even when the final allocation filled the chunk.
++  const size_t end=chunk.used+len, padding=(kAlign-end%kAlign)%kAlign;
++  chunk.used=end+std::min(padding,chunk.capacity-end);
+   return dst;
+  }
+  // Each call in the order added, each destroyed once it ran; the batch is empty after.
+@@ -2388,6 +2397,8 @@
+    }
+    chunk.used=0;
+   }
++  for(Chunk &chunk:argumentChunks)chunk.used=0;
++  argumentAt=0;
+   at=0;count=0;
+  }
+ };

@@ -1,0 +1,17 @@
+Preserve the native PM shutdown phase in the tablet's existing panic capture.
+
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -880,6 +880,12 @@ IOShutdownNotificationsTimedOut(
+ 	thread_call_param_t p1)
+ {
+ #if !defined(__x86_64__)
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	IOPMrootDomain *domain = IOService::getPMRootDomain();
++	if (domain) {
++		domain->panicWithShutdownLog((uint32_t)(uintptr_t)p1 * 1000);
++	}
++#endif
+ 	/* 30 seconds has elapsed - panic */
+ 	panic("Halt/Restart Timed Out");
+ 

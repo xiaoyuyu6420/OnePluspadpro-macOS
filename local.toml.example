@@ -1,0 +1,15 @@
+# Copy to local.toml for host-only source paths. These do not change source pins.
+[[source]]
+name = "ShengUfs"
+kind = "driver"
+local = "sources/ShengUfs"
+
+[[source]]
+name = "sm8550"
+kind = "soc"
+local = "sources/UniXNU-sm8550-common"
+
+[[source]]
+name = "xnu"
+kind = "refer"
+local = "sources/xnu-git"

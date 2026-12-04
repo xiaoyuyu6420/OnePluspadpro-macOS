@@ -1,0 +1,53 @@
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -258,6 +258,9 @@
+ }
+ 
+ pub(super) struct CommandBufferShared {
++    /// Optional native-driver annotation of this command buffer's recorded Vulkan encoders.
++    /// Set before commit. Deferred scheduler passes use the owner of the actual batch.
++    host_import_observer: std::sync::OnceLock<Arc<dyn Fn(u64) + Send + Sync>>,
+     /// Its ID ([`CommandBuffer::object_id`]), which the notices announced for its work name.
+     id: ObjectId,
+     /// The generation of its device it was made on (`device/line.rs`), taken once at its making:
+@@ -3108,6 +3111,7 @@
+             KeptState::fresh()
+         });
+         CommandBuffer(Arc::new(CommandBufferShared {
++            host_import_observer: std::sync::OnceLock::new(),
+             id: ObjectId::new(),
+             generation: Arc::clone(queue.device().shared_arc()),
+             device: queue.device().clone(),
+@@ -4217,6 +4221,12 @@
+         self.commit_as("commit_and_submit", None, Hand::Pass)?;
+         device.shared().scheduler.submit_at_commit(device, &self.0);
+         Ok(())
++    }
++
++    /// Install a driver observer for the Vulkan recordings of this command buffer.
++    /// Only application encoder recordings are annotated. Auxiliary scheduler work keeps full maintenance.
++    pub fn set_recorded_import_observer(&self, observer: Arc<dyn Fn(u64) + Send + Sync>) -> bool {
++        self.0.host_import_observer.set(observer).is_ok()
+     }
+ 
+     /// Commit the command buffer as failed with `failure`: a runtime extension, no Metal call
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -1444,6 +1444,15 @@
+             (false, true) => {}
+             (false, false) => infos.push(second),
+         }
++        if let Some(observe) = self.host_import_observer.get() {
++            // The same scheduler pass may drain several Metal command buffers. Associate only
++            // this batch's original encoder recordings; synthetic barriers and staging stay untagged.
++            for part in &state.recorded[start..end] {
++                for command in &part.raws {
++                    observe(ash::vk::Handle::as_raw(*command));
++                }
++            }
++        }
+         let submits = &infos[..];
+         let buffers = (submits.iter())
+             .map(|info| info.command_buffer_count as usize)

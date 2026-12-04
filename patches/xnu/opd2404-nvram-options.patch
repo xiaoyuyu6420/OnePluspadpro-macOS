@@ -1,0 +1,14 @@
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1671,6 +1671,10 @@ IODTPlatformExpert::createNubs( IOService * parent, OSIterator * iter )
+ 		while ((next = (IORegistryEntry *) iter->getNextObject())) {
+ 			OSSafeReleaseNULL(nub);
+ 
++			if (next == dtNVRAM || OSDynamicCast(IODTNVRAM, next) != NULL) {
++				continue;
++			}
++
+ 			if (NULL == (nub = createNub( next ))) {
+ 				continue;
+ 			}

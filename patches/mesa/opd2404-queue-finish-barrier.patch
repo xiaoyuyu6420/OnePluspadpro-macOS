@@ -1,0 +1,25 @@
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 6c13521..757b68e 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -521,9 +521,7 @@ util_queue_kill_threads(struct util_queue *queue, unsigned keep_num_threads,
+ static void
+ util_queue_finish_execute(void *data, void *gdata, int num_thread)
+ {
+-   util_barrier *barrier = data;
+-   if (util_barrier_wait(barrier))
+-      util_barrier_destroy(barrier);
++   util_barrier_wait(data);
+ }
+ 
+ void
+@@ -729,6 +727,9 @@ util_queue_finish(struct util_queue *queue)
+       util_queue_fence_destroy(&fences[i]);
+    }
+ 
++   /* All finish jobs have returned from the barrier, including workers
++    * waking on the Darwin condition variable. */
++   util_barrier_destroy(&barrier);
+    free(fences);
+ }
+ 

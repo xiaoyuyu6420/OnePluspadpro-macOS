@@ -1,0 +1,31 @@
+Initialize the calendar without an IORTC service wait when the OPD2404
+device tree does not attach an RTC to this kernel.
+
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -73,12 +73,23 @@
+ IOKitInitializeTime( void )
+ {
+ 	mach_timespec_t         t;
++	bool rtcDescribed = true;
++
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++	// Match ArmDTPlatform's RTC readiness policy. Without a node the
++	// platform has no hardware RTC driver to wait for during boot.
++	IORegistryEntry *rtc = IORegistryEntry::fromPath("/arm-io/rtc", gIODTPlane);
++	rtcDescribed = rtc != nullptr;
++	OSSafeReleaseNULL(rtc);
++#endif
+ 
+ 	t.tv_sec = 30;
+ 	t.tv_nsec = 0;
+ 
+-	IOService::waitForService(
+-		IOService::resourceMatching("IORTC"), &t );
++	if (rtcDescribed) {
++		IOService::waitForService(
++			IOService::resourceMatching("IORTC"), &t );
++	}
+ #if defined(__i386__) || defined(__x86_64__)
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IONVRAM"), &t );

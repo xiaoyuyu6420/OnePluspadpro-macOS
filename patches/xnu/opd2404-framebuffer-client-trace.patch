@@ -1,0 +1,48 @@
+Record original WindowServer calls through the macOS framebuffer user client.
+
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -67,6 +67,9 @@
+ #endif /* CONFIG_MACF */
+ 
+ #include <IOKit/assert.h>
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++#include <pexpert/pexpert.h>
++#endif
+ 
+ #include "IOServicePrivate.h"
+ #include "IOKitKernelInternal.h"
+@@ -6629,6 +6632,33 @@
+ 	}
+ 	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+ 
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	static int opd2404IomfbTraceLevel = -1;
++	if (__builtin_expect(opd2404IomfbTraceLevel < 0, 0)) {
++		unsigned enabled = 0;
++		opd2404IomfbTraceLevel = PE_parse_boot_argn("opd2404-boot-trace", &enabled, sizeof(enabled)) ? static_cast<int>(enabled) : 0;
++	}
++	if (__builtin_expect(opd2404IomfbTraceLevel >= 2 && selector < 128, 0) &&
++	    !strcmp(getMetaClass()->getClassName(), "IOMobileFramebufferUserClient")) {
++		char name[17]{};
++		proc_selfname(name, sizeof(name));
++		if (!strcmp(name, "WindowServer")) {
++			static uint64_t lastStatus[128];
++			const unsigned inputIndex = selector == 72 && args->scalarInputCount >= 3 ? 2 : 0;
++			const uint64_t input = args->scalarInputCount ? args->scalarInput[inputIndex] : 0;
++			const uint64_t notification = selector == 72 ? (input & 0xff) : 0;
++			const uint64_t status = ((notification + 1) << 32) | static_cast<uint32_t>(ret);
++			if (__atomic_exchange_n(&lastStatus[selector], status, __ATOMIC_RELAXED) != status) {
++				const uint64_t output = !ret && args->scalarOutputCount ? args->scalarOutput[0] : 0;
++				IOLog("OPD2404 IOMFB pid=%d selector=%u return=%08x scalar=%u:%llx/%u:%llx struct=%u:%u\n",
++				    proc_selfpid(), selector, static_cast<unsigned>(ret),
++				    args->scalarInputCount, input, args->scalarOutputCount, output,
++				    args->structureInputSize, args->structureOutputSize);
++			}
++		}
++	}
++#endif
++
+ 	return ret;
+ }
+ 

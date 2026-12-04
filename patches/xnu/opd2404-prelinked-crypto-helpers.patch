@@ -1,0 +1,28 @@
+Keep the existing original-provider lookup/start interfaces available for this
+board's prelinked mode. The source-provider STARTUP entry remains disabled.
+
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -506,7 +506,7 @@
+ }
+ 
+ /* Internal source-provider verification; no replacement callbacks or skipped POST. */
+-#if defined(XNU_SOURCE_CORECRYPTO14)
++#if defined(XNU_SOURCE_CORECRYPTO14) || (defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404)
+ #include <kern/startup.h>
+ #include <mach/kmod.h>
+ #include <mach-o/loader.h>
+@@ -599,6 +599,7 @@
+ 	return source_corecrypto14_status;
+ }
+ 
++#if defined(XNU_SOURCE_CORECRYPTO14)
+ static void
+ source_corecrypto14_bootstrap(void)
+ {
+@@ -632,4 +633,5 @@
+ }
+ /* PE_init_iokit hashes the platform UUID through the crypto KPIs before EARLY_BOOT runs. */
+ STARTUP(SYSCTL, STARTUP_RANK_LAST, source_corecrypto14_bootstrap);
+ #endif
++#endif

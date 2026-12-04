@@ -1,0 +1,53 @@
+--- a/NativeAdrenoABI.h
++++ b/NativeAdrenoABI.h
+@@ -95,4 +95,10 @@
+     NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiMaxBuffers];
+ };
++/* The original v2 clients send exactly 128 slots and use full-VM maintenance. */
++enum { NativeAdrenoLegacySubmitSlots = 128, NativeAdrenoLegacySubmitBytes = 3104 };
++static_assert(sizeof(NativeAdrenoAbiSubmit) == 3872, "scoped submit wire size");
++static_assert(__builtin_offsetof(NativeAdrenoAbiSubmit, buffers) +
++              sizeof(NativeAdrenoAbiSubmitBuffer) * NativeAdrenoLegacySubmitSlots ==
++              NativeAdrenoLegacySubmitBytes, "legacy submit wire size");
+ struct NativeAdrenoAbiMetadata {
+     uint64_t handle;              /* object identity */
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -575,5 +575,6 @@
+     const size_t expected_in=inputSize(method),expected_out=outputSize(method);
+     if(expected_in==SIZE_MAX || expected_out==SIZE_MAX)return kIOReturnUnsupported;
+-    if(input_size!=expected_in || output_size!=expected_out)return kIOReturnBadArgument;
++    const bool legacy_submit=method==NativeAdrenoMethodSubmit && input_size==NativeAdrenoLegacySubmitBytes;
++    if((!legacy_submit && input_size!=expected_in) || output_size!=expected_out)return kIOReturnBadArgument;
+     if((expected_in && !input) || (expected_out && !output))return kIOReturnBadArgument;
+     IOReturn status=kIOReturnSuccess;
+@@ -629,5 +630,10 @@
+     case NativeAdrenoMethodSubmit: {
+         NativeAdrenoAbiSubmit &request=submit_request_;
+-        memcpy(&request,input,sizeof(request));
++        memcpy(&request,input,input_size);
++        if(legacy_submit) {
++            if(request.reserved || !request.buffer_count || request.buffer_count>NativeAdrenoLegacySubmitSlots)
++                return kIOReturnBadArgument;
++            memset(reinterpret_cast<uint8_t *>(&request)+input_size,0,sizeof(request)-input_size);
++        }
+         NativeAdrenoAbiSubmitReply reply{};
+         status=submit(&request,&reply,clock);
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -1053,5 +1053,5 @@
+         {&action,0,sizeof(NativeAdrenoAbiBoMap),0,sizeof(NativeAdrenoAbiBoMapReply)},
+         {&action,0,sizeof(NativeAdrenoAbiBoFree),0,0},
+-        {&action,0,sizeof(NativeAdrenoAbiSubmit),0,sizeof(NativeAdrenoAbiSubmitReply)},
++        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiSubmitReply)}, /* core validates both exact sizes */
+         {&action,0,sizeof(NativeAdrenoAbiWaitFence),0,0},
+         {&action,0,0,0,sizeof(NativeAdrenoAbiTimestamp)},
+--- a/NativeAdrenoService.cpp
++++ b/NativeAdrenoService.cpp
+@@ -618,5 +618,5 @@
+         {&action,0,sizeof(NativeAdrenoAbiBoMap),0,sizeof(NativeAdrenoAbiBoMapReply)},
+         {&action,0,sizeof(NativeAdrenoAbiBoFree),0,0},
+-        {&action,0,sizeof(NativeAdrenoAbiSubmit),0,sizeof(NativeAdrenoAbiSubmitReply)},
++        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiSubmitReply)}, /* core validates both exact sizes */
+         {&action,0,sizeof(NativeAdrenoAbiWaitFence),0,0},
+         {&action,0,0,0,sizeof(NativeAdrenoAbiTimestamp)},

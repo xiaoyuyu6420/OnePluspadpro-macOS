@@ -1,0 +1,93 @@
+Capture PID 1 and watchdogd failures in the existing exit panic when the
+board Boot trace is enabled. Preserve the original exit and panic policies.
+
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -898,6 +898,23 @@
+ #endif /* MACH_BSD */
+ }
+ 
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++uint32_t opd2404_diagnostic_cache_slide(void);
++uint32_t
++opd2404_diagnostic_cache_slide(void)
++{
++	return current_task()->task_shared_region_slide;
++}
++
++extern struct arm_saved_state *find_user_regs(thread_t);
++struct arm_saved_state *opd2404_diagnostic_user_state(void);
++struct arm_saved_state *
++opd2404_diagnostic_user_state(void)
++{
++	return find_user_regs(current_thread());
++}
++#endif
++
+ /*
+  *	Routine:	exception_triage
+  *	Purpose:
+@@ -922,6 +939,11 @@
+ 	task_t   task   = current_task();
+ 
+ 	assert(codeCnt > 0);
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	extern void opd2404_capture_init_fault(int, const int64_t *, unsigned, void *, uint32_t);
++	opd2404_capture_init_fault(exception, code, codeCnt, find_user_regs(thread),
++	    task->task_shared_region_slide);
++#endif
+ 
+ 	if (VM_MAP_PAGE_SIZE(task->map) < PAGE_SIZE) {
+ 		DEBUG4K_EXC("thread %p task %p map %p exception %d codes 0x%llx 0x%llx\n",
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1995,7 +1995,7 @@
+ 	}
+ 
+ 	const char *prefix_str;
+-#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
++#if (defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS) || (defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS)
+ 	char prefix_str_buf[1024];
+ #else
+ 	char prefix_str_buf[128];
+@@ -2009,10 +2009,21 @@
+ 		} else {
+ 			prefix_str = "initproc failed to start";
+ 		}
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++		extern void opd2404_format_init_fault(const char *, int, int, char *, size_t);
++		opd2404_format_init_fault(prefix_str, WTERMSIG(rv), p->si_pid, prefix_str_buf, sizeof(prefix_str_buf));
++		prefix_str = prefix_str_buf;
++#endif
+ 	} else {
+ 		/* For processes that aren't launchd, just use the process name and pid */
+ 		snprintf(prefix_str_buf, sizeof(prefix_str_buf), "%s[%d] exited", p->p_name, proc_getpid(p));
+ 		boot_progress_critical_exit(proc_getpid(p), prefix_str_buf, sizeof(prefix_str_buf));
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++		if (!strcmp(p->p_name, "watchdogd")) {
++			extern void opd2404_append_watchdog_fault(int, int, char *, size_t);
++			opd2404_append_watchdog_fault(proc_getpid(p), WTERMSIG(rv), prefix_str_buf, sizeof(prefix_str_buf));
++		}
++#endif
+ 		prefix_str = prefix_str_buf;
+ 	}
+ 
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2540,6 +2540,16 @@
+ 		/* Set the stack */
+ 		thread_setuserstack(thread, ap);
+ 	}
++
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	if (proc_getpid(p) == 1) {
++		extern void opd2404_note_init_exec(uint64_t);
++		opd2404_note_init_exec(load_result.mach_header);
++	} else if (!strcmp(proc_best_name(p), "watchdogd")) {
++		extern void opd2404_note_watchdog_exec(int, uint64_t);
++		opd2404_note_watchdog_exec(proc_getpid(p), load_result.mach_header);
++	}
++#endif
+ 
+ 	if (load_result.dynlinker || load_result.is_rosetta) {
+ 		user_addr_t        ap;

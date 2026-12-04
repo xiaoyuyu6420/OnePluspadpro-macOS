@@ -1,0 +1,27 @@
+[Defines]
+  INF_VERSION = 0x00010019
+  BASE_NAME = PadUsbLogDxe
+  FILE_GUID = F86FD647-DF69-478A-A487-F8460245A673
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT = PadUsbLogEntry
+[Sources]
+  PadUsbLogDxe.c
+[Packages]
+  MdePkg/MdePkg.dec
+  AdvLoggerPkg/AdvLoggerPkg.dec
+  QcomPkg/QcomPkg.dec
+[LibraryClasses]
+  AdvancedLoggerAccessLib
+  ArmSmcLib
+  BaseMemoryLib
+  DebugLib
+  MemoryAllocationLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+[Protocols]
+  gAdvancedLoggerProtocolGuid
+  gEfiUsbDeviceProtocolGuid
+[Depex]
+  gAdvancedLoggerProtocolGuid AND gEfiUsbDeviceProtocolGuid

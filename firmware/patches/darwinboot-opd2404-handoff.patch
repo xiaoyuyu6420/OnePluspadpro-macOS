@@ -1,0 +1,60 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -758,6 +758,28 @@
+       (CompareMem (Sector, (CONST VOID *)(UINTN)(Start + Size - sizeof (Sector)), sizeof (Sector)) != 0)) { return; }
+   Inputs[DARWIN_INPUT_PAYLOAD_DISK].State |= DARWIN_INPUT_VERIFIED;
+ }
++
++#if PAD_PROBE_UFS_FAT
++// Keep this group in sync with OPD2404's PadProbeResetDxe.
++STATIC CONST EFI_GUID mPadHandoff = { 0x8b8b01e2, 0xd703, 0x4884, { 0xa4, 0x34, 0x62, 0xa6, 0x52, 0xdb, 0xc1, 0x83 } };
++
++STATIC VOID EFIAPI
++PadHandoffNotify (EFI_EVENT Event, VOID *Context)
++{
++  (VOID)Event;
++  (VOID)Context;
++}
++
++STATIC VOID
++PublishPadHandoff (VOID)
++{
++  EFI_EVENT Event;
++  if (!EFI_ERROR (gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, PadHandoffNotify, NULL, &mPadHandoff, &Event))) {
++    gBS->SignalEvent (Event);
++    gBS->CloseEvent (Event);
++  }
++}
++#endif
+ 
+ STATIC
+ EFI_STATUS
+@@ -853,6 +875,18 @@
+       CommandLine[Index] = (CHAR8)Request->BootArgs[Index];
+     }
+   }
++#if PAD_PROBE_XNU_PAGES
++  STATIC CONST CHAR8 Marker[] = "opd2404-page-diag=1";
++  CHAR8 *PageArg = AsciiStrStr (CommandLine, Marker);
++  if (PageArg == NULL || (PageArg != CommandLine && PageArg[-1] != ' ') ||
++      (PageArg[sizeof (Marker) - 1] != '\0' && PageArg[sizeof (Marker) - 1] != ' ') ||
++      AsciiStrStr (PageArg + sizeof (Marker) - 1, Marker) != NULL) {
++    DEBUG ((DEBUG_WARN, "DARWINBOOT: missing or ambiguous OPD2404 page checkpoint argument\n"));
++    return EFI_INVALID_PARAMETER;
++  }
++  PageArg[sizeof (Marker) - 2] = '2';
++  DEBUG ((DEBUG_WARN, "DARWINBOOT: armed XNU runtime 16 KiB checkpoint\n"));
++#endif
+   Root = NULL;
+   Image = NULL;
+   Tree = NULL;
+@@ -1115,6 +1149,9 @@
+           READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
+   DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
+   DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
++#if PAD_PROBE_UFS_FAT
++  PublishPadHandoff ();
++#endif
+   for (Attempt = 0; Attempt < 3; Attempt++) {
+     MapSize = Capacity;
+     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);

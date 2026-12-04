@@ -1,0 +1,145 @@
+schema_version = 2
+
+[board]
+# XNU boots on this unit with 16 KiB translations (TCR_EL1=0x800226519a511, TG0=2, TG1=1).
+example = false
+name = "opd2404"
+soc = "SM8650"
+soc_source = "sm8550"
+os_profile = "macos-27.3-26C5035r"
+description = "OnePlus Pad Pro OPD2404 12 GB / OP5D77L1, native 16 KiB bring-up"
+kit = "opd2404"
+
+[arch]
+# The board patch and compile audit implement this selection; metadata alone does not.
+page_size = 16384
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "AppleKeyStoreState", "XnuPrelink", "DarwinBoot", "ShengUfs", "VirtioMmioBlock", "VerifiedRoot", "RamBlock", "GopFramebuffer"]
+
+[kernel]
+defconfig = "opd2404_macos_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
+# Reuse the guarded compatibility call site required by the shared macOS series.
+# No SM8550 PMGR hardware path or legacy secondary-CPU patch is enabled.
+patch_series = ["arch:patches/xnu/series", "device:patches/xnu/soc-series", "os:patches/xnu/series", "device:patches/xnu/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-software-aes-bindings.py",
+  "build-mockfs-fixture.py",
+  "build-libpthread-kernel.py",
+  "build_pad_kernel_support.py",
+  "build_pad_source_storage.py",
+  "build_pad_pmgr.py",
+  "build_pad_watchdog.py",
+  "build_pad_display.py",
+]
+# VirtioMmioBlock supplies VerifiedBlockPolicy.h here; no VirtIO transport is enabled.
+embedded_components = { VirtioMmioBlock = "build_pad_source_storage.py", ShengUfs = "build_pad_source_storage.py", RamBlock = "build_pad_source_storage.py", AppleKeyStoreState = "build_pad_display.py" }
+
+[kernel.prelink]
+tool = "scripts/prelink_pad_kernel.py"
+
+[device_tree]
+source = "device:dts/opd2404.dts"
+include_dirs = ["soc:dts"]
+
+[firmware]
+config = "caihong"
+dsc = "Platforms/OnePlus/caihongPkg/caihong.dsc"
+fd = "Build/caihongPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+preflight = ["scripts/prepare_pad_firmware.py"]
+submodules = ["Common/Mu", "Common/Mu_OEM_Sample", "Mu_Basecore"]
+packages = ["{uefi}", "{uefi}/Platforms/OnePlus", "{uefi}/Common/Mu", "{uefi}/Common/Mu_OEM_Sample", "{uefi}/Mu_Basecore", "{uefi}/Silicon/Qualcomm", "{uefi}/Silicon/Silicium", "{tree}/package", "{uefi}/BoardDarwinBoot", "{edk2}"]
+
+[firmware.defines]
+DEVICE_MODEL = "0"
+ENABLE_SECUREBOOT = "0"
+
+[bootimg]
+dtb = ".cache/firmware/caihong.dtb"
+
+[bootimg.image]
+base = 0xA7100000
+# Android transport alignment is independent of the XNU CPU translation granule.
+pagesize = 4096
+header_version = 4
+
+[userdata]
+# Original Android userdata bounds from both GPT copies on the 256 GB target.
+first_lba = 3769068
+last_lba = 61305850
+lba_bytes = 4096
+
+[payload]
+tools = true
+volume = "UNIXNUPAD"
+size_mib = 256
+loader = "firmware"
+title = "UniXNU macOS OPD2404 (16 KiB bring-up)"
+# The 8 GiB compressor reservation leaves VA for KMEM ranges with the full DDR map.
+# apfs-boot-shim=1 shows the addon's owner apfs_boot_util over the stock one: the read-only root
+# container has no VM/Preboot/xART role volumes, and the kernel mounts Data itself.
+# aks=1, aks-sls=3 and offline-key-events=1 select the board's software AppleKeyStore stand-in:
+# no keybag or passcode, unlocked since boot, with software key wrapping. This is not hardware
+# data protection; the board has no SEP.
+# panic_on_crash_disabled=1 keeps launchd's POSIX_SPAWN_PANIC_ON_NON_ZERO_EXIT policy from
+# panicking the kernel when a non-critical boot service fails. The current Data seed has only
+# the template timezone symlink, so tzinit exits ENOENT; remove this once the Data image carries
+# an installed /var/db/timezone/tz dataset and tzinit exits 0.
+# acm_fastsim=1 selects AppleCredentialManager's in-kernel software target, as the project's
+# keystore-state area records for the reference desktop; without SEP the stock endpoint wait
+# times out and LocalAuthentication cannot complete.
+kernel_args = ["-v", "serial=3", "vc-text=1", "exec-log=1", "smp=1", "armcpu-edge=1", "armcpu-diagnostics=1", "opd2404-page-diag=1", "timebase-hz=19200000", "vm_compression_limit=524288", "apfs-boot-shim=1", "aks=1", "aks-sls=3", "offline-key-events=1", "panic_on_crash_disabled=1", "acm_fastsim=1"]
+
+[payload.adt]
+chip_id = "6050"
+unique_chip_id = "required"
+owned_memory_size = "0x180000000"
+owned_memory_outside_ranges = 64
+
+[adt.root.string]
+model = "OPD2404"
+target-type = "caihong"
+target-sub-type = "OP5D77L1"
+compatible = "oneplus,opd2404"
+manufacturer = "OnePlus"
+
+[adt.product.string]
+product-name = "OnePlus Pad Pro"
+product-description = "OnePlus Pad Pro OPD2404"
+unique-model = "OP5D77L1"
+# GopFramebuffer presents one 8-bit SDR mode with sRGB primaries.
+artwork-display-gamut = "sRGB"
+
+[adt.defaults.u32]
+# The board has CPU_ON for all cores. This keeps suspend off for every boot; a payload
+# carrying platform-sleep=1 lifts it in IOPMrootDomain only when ArmCpu installed its
+# sleep hook (patches/xnu/opd2404-platform-sleep.patch). The wake path is built but has
+# not been observed on hardware.
+sleep-disabled = 1
+# XNU's memsize / 64 KiB + 1024 formula, estimated from the 12 GB unit's
+# 0x2e309d000 bytes of System RAM in the target device memory map.
+# The local DarwinBoot handoff size still needs on-device confirmation.
+"kern.maxvnodes" = 190217
+
+[payload.runtime]
+tool = "scripts/build_pad_boot_runtime.py"
+target = "macos27"
+build = "26C5035r"
+data_seed_tool = "scripts/make-macos-data-seed.py"
+data_gib = 32
+skip_setup = false
+boot_shims = true
+gpu_addon = true
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+
+[package]
+unixnu = "sources/UniXNU"
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "opd2404_macos_defconfig"

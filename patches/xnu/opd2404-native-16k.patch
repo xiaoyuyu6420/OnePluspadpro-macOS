@@ -1,0 +1,46 @@
+Use native 16 KiB CPU translation for the OPD2404 board build only.
+Carry the board selector from CFLAGS_EXTRA into the assembly flags as well.
+Cold entry otherwise builds 4 KiB tables while C uses 16 KiB pages.
+Keep the generic non-Apple platform configuration; do not select Apple CPU
+register programming or the VMAPPLE paravirtualized platform.
+
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -855,7 +855,8 @@
+ #
+ # Default SFLAGS
+ #
+-SFLAGS_GEN = -D__ASSEMBLER__ -DASSEMBLER $(OTHER_CFLAGS)
++SFLAGS_GEN = -D__ASSEMBLER__ -DASSEMBLER $(OTHER_CFLAGS) \
++	     $(filter -DXNU_BOARD_OPD2404=1,$(CFLAGS_EXTRA))
+ 
+ SFLAGS_RELEASE	=
+ SFLAGS_DEVELOPMENT	=
+
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -11,6 +11,10 @@
+ #define BCM2837
+ #define ARM_ARCH_TIMER
+ 
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++/* SM8650 Cortex-X4/A720/A520 implement the 16 KiB CPU granule. */
++#define __ARM_16K_PG__            1
++#endif
+ #define __ARM_ARCH__              8
+ #define __ARM_VMSA__              8
+ #define __ARM_VFP__               4
+
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -146,7 +146,9 @@ LEXT(reset_vector)
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++	and		x0, x15, #0xFFFF					// OPD2404 DT CPU IDs include Affinity1.
++#elif HAS_CLUSTER
+ 	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0

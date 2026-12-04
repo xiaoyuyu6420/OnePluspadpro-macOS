@@ -1,0 +1,18 @@
+Publish the kernel TTBR1 root to OPD2404 secondary CPUs before PSCI CPU_ON.
+Their reset vector reads cpu_ttep before enabling the MMU or data cache.
+
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -934,6 +934,12 @@ cpu_start(int cpu)
+ 
+ 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
+ 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404 && !CONFIG_SPTM
++		/* The secondary loads this root pointer with its cache off. */
++		extern pmap_paddr_t cpu_ttep;
++		flush_dcache((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep), FALSE);
++#endif
++
+ #if CONFIG_SPTM
+ 		/**
+ 		 * On SPTM devices, CTRR is configured entirely by the SPTM. Due to this, this logic

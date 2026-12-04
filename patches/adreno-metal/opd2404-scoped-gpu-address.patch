@@ -1,0 +1,61 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1141,7 +1141,9 @@
+ - (void *)contents {return nmb_buffer_contents(_handle);}
+ - (uint64_t)gpuAddress {
+  const uint64_t address=nmb_buffer_gpu_address(_handle);
+- if(address && !gOpaqueGpuAddresses.exchange(true)){
++ // Only an imported buffer's opaque GPU address can alias host-imported memory.
++ // GPU-owned Metal buffers are always maintained outside the host-import scope.
++ if(address && (_wrapped || _importedSurface) && !gOpaqueGpuAddresses.exchange(true)){
+   const auto hooks=resolveTurnipHooks();
+   if(hooks.disableRecordedImports)hooks.disableRecordedImports();
+  }
+@@ -2795,6 +2797,19 @@
+ }
+ @end
+ 
++static void noteUsedHostResource(NBCommandBuffer *owner, id<MTLResource> r, MTLResourceUsage u) {
++ if(!owner || !r)return;
++ const uint32_t mode=(u & MTLResourceUsageWrite)?3u:1u;
++ if([(id)r isKindOfClass:[NBBuffer class]]) {
++  NBBuffer *buffer=(NBBuffer *)r;
++  if(buffer.wrapped)[owner noteHostAddress:buffer.wrapped mode:mode];
++ } else if([(id)r isKindOfClass:[NBTexture class]]) {
++  NBTexture *texture=(NBTexture *)r;
++  if(texture.surface)[owner noteHostAddress:IOSurfaceGetBaseAddress(texture.surface) mode:mode];
++  else if(texture.buffer.wrapped)[owner noteHostAddress:texture.buffer.wrapped mode:mode];
++ } else owner->unscopedHostAccess=true;
++}
++
+ @interface NBComputeEncoder : NBEncoder
+ @end
+ @implementation NBComputeEncoder
+@@ -2838,7 +2853,7 @@
+  const std::array<uint64_t,3> g={group.width,group.height,group.depth};
+  ENCODE([self check:nmb_compute_dispatch_indirect(self.handle,[(NBBuffer *)buffer handle],offset,g.data()) what:"indirect dispatch"]);
+ }
+-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {(void)r;(void)u; NBCommandBuffer *owner=self.commandBuffer;if(owner)owner->unscopedHostAccess=true;}
++- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {noteUsedHostResource(self.commandBuffer,r,u);}
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
+ @end
+ 
+@@ -3112,7 +3127,7 @@
+  if(!ci || !ib){[self.commandBuffer refuse:@"nil control point index or indirect buffer"];return;}
+  [self patches:n start:0 count:0 patchIndex:pi offset:po points:ci offset:co instances:0 base:0 indirect:ib offset:io];
+ }
+-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {(void)r;(void)u;(void)s; NBCommandBuffer *owner=self.commandBuffer;if(owner)owner->unscopedHostAccess=true;}
++- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {(void)s; noteUsedHostResource(self.commandBuffer,r,u);}
+ - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:true];}
+ - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}
+ @end
+@@ -3504,8 +3519,7 @@
+   if(buffer.wrapped)[self noteHostAddress:buffer.wrapped mode:3u];
+  } else if([resource isKindOfClass:[NBTexture class]]) {
+   NBTexture *texture=(NBTexture *)resource;
+-  if(texture.surface)[self noteHostAddress:IOSurfaceGetBaseAddress(texture.surface) mode:3u];
+-  else if(texture.buffer.wrapped)[self noteHostAddress:texture.buffer.wrapped mode:3u];
++  if(!texture.surface && texture.buffer.wrapped)[self noteHostAddress:texture.buffer.wrapped mode:3u];
+  }
+ }
+ // The resources go: the command buffer completed, was refused, or was released without a commit.

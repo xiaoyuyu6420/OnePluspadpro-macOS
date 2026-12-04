@@ -1,0 +1,167 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -309,9 +309,16 @@
+   return Found ? EFI_SUCCESS : EFI_LOAD_ERROR;
+ }
+ 
++// Optional /chosen table for the OPD2404 12 GB final EFI map.
++#define PAD_EFI_AUDIT_HEADER  32
++#define PAD_EFI_AUDIT_RECORD  32
++#define PAD_EFI_AUDIT_LIMIT   256
++#define PAD_EFI_AUDIT_BYTES   (PAD_EFI_AUDIT_HEADER + PAD_EFI_AUDIT_RECORD * PAD_EFI_AUDIT_LIMIT)
++#define PAD_EFI_AUDIT_INVALID (MAX_UINTN - 1)
++
+ STATIC
+ BOOLEAN
+-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset)
++AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset, UINTN *AuditOffset)
+ {
+   UINT32 Properties;
+   UINT32 Children;
+@@ -326,6 +333,7 @@
+   UINTN  ExcludedCandidate;
+   UINTN  ExcludedLength;
+   UINTN  InputsCandidate;
++  UINTN  AuditCandidate;
+   CONST UINT8 *Name;
+   UINTN  NameLength;
+ 
+@@ -339,6 +347,7 @@
+   ExcludedCandidate = MAX_UINTN;
+   ExcludedLength = 0;
+   InputsCandidate = MAX_UINTN;
++  AuditCandidate = MAX_UINTN;
+   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
+   Properties = U32 (Data + *Offset);
+   Children = U32 (Data + *Offset + 4);
+@@ -393,6 +402,15 @@
+           !IsZeroBuffer (Data + *Offset, Length)) { return FALSE; }
+       InputsCandidate = *Offset;
+     }
++    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "opd2404-efi-memory-audit") == 0) {
++      // Only fill a single, correctly sized reserved value. An invalid slot disables this diagnostic.
++      if ((AuditCandidate == MAX_UINTN) && (Length == PAD_EFI_AUDIT_BYTES) &&
++          IsZeroBuffer (Data + *Offset, Length)) {
++        AuditCandidate = *Offset;
++      } else {
++        AuditCandidate = PAD_EFI_AUDIT_INVALID;
++      }
++    }
+     *Offset += Length;
+     if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
+     *Offset = ALIGN_VALUE (*Offset, 4);
+@@ -431,11 +449,77 @@
+     if ((Path != 1) || (*InputsOffset != MAX_UINTN)) { return FALSE; }
+     *InputsOffset = InputsCandidate;
+   }
++  if ((Path == 1) && (AuditCandidate != MAX_UINTN)) {
++    *AuditOffset = (*AuditOffset == MAX_UINTN) ? AuditCandidate : PAD_EFI_AUDIT_INVALID;
++  }
+   if (Children > (Size - *Offset) / 8) { return FALSE; }
+   for (Index = 0; Index < Children; Index++) {
+-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset)) { return FALSE; }
++    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset, AuditOffset)) { return FALSE; }
+   }
+   return TRUE;
++}
++
++// Capture only the two reviewed low-memory ranges. This runs between GetMemoryMap and
++// ExitBootServices and must use only preallocated memory and ordinary memory access.
++STATIC
++VOID
++PadCaptureEfiMemoryAudit (UINT8 *Table, CONST VOID *Map, UINTN MapSize, UINTN Stride, UINT32 Version, UINT32 Attempt)
++{
++  STATIC CONST UINT64 Windows[][2] = {
++    { 0xA8000000ULL, 0xB8000000ULL },
++    { 0xCDB60000ULL, 0xD3A00000ULL },
++  };
++  UINT32 Flags;
++  UINT32 Written;
++  UINT32 Matches;
++
++  ZeroMem (Table, PAD_EFI_AUDIT_BYTES);
++  CopyMem (Table, "OPDEFIM1", 8);
++  WriteUnaligned32 ((UINT32 *)(Table + 8), 1);
++  WriteUnaligned32 ((UINT32 *)(Table + 24), Attempt);
++  WriteUnaligned32 ((UINT32 *)(Table + 28), Version);
++  Flags = 0;
++  Written = 0;
++  Matches = 0;
++
++  if ((Stride < sizeof (EFI_MEMORY_DESCRIPTOR)) || (MapSize == 0) || (MapSize % Stride != 0)) {
++    Flags |= BIT1;
++  } else {
++    for (UINTN Offset = 0; Offset < MapSize; Offset += Stride) {
++      EFI_MEMORY_DESCRIPTOR Descriptor;
++      CopyMem (&Descriptor, (CONST UINT8 *)Map + Offset, sizeof (Descriptor));
++      if ((Descriptor.PhysicalStart & (EFI_PAGE_SIZE - 1)) || (Descriptor.NumberOfPages == 0) ||
++          (Descriptor.NumberOfPages > (MAX_UINT64 - Descriptor.PhysicalStart) / EFI_PAGE_SIZE)) {
++        Flags |= BIT1;
++        continue;
++      }
++      UINT64 End = Descriptor.PhysicalStart + Descriptor.NumberOfPages * EFI_PAGE_SIZE;
++      for (UINT32 Window = 0; Window < ARRAY_SIZE (Windows); Window++) {
++        UINT64 Start = MAX (Descriptor.PhysicalStart, Windows[Window][0]);
++        UINT64 Limit = MIN (End, Windows[Window][1]);
++        if (Start >= Limit) {
++          continue;
++        }
++        if (Matches < MAX_UINT32) {
++          Matches++;
++        }
++        if (Written == PAD_EFI_AUDIT_LIMIT) {
++          Flags |= BIT0;
++          continue;
++        }
++        UINT8 *Record = Table + PAD_EFI_AUDIT_HEADER + Written * PAD_EFI_AUDIT_RECORD;
++        WriteUnaligned64 ((UINT64 *)(Record + 0), Start);
++        WriteUnaligned64 ((UINT64 *)(Record + 8), (Limit - Start) / EFI_PAGE_SIZE);
++        WriteUnaligned64 ((UINT64 *)(Record + 16), Descriptor.Attribute);
++        WriteUnaligned32 ((UINT32 *)(Record + 24), Descriptor.Type);
++        WriteUnaligned32 ((UINT32 *)(Record + 28), Window);
++        Written++;
++      }
++    }
++  }
++  WriteUnaligned32 ((UINT32 *)(Table + 12), Flags);
++  WriteUnaligned32 ((UINT32 *)(Table + 16), Written);
++  WriteUnaligned32 ((UINT32 *)(Table + 20), Matches);
+ }
+ 
+ STATIC
+@@ -870,6 +954,7 @@
+   UINT64                          Allocated;
+   UINT64                          Cursor;
+   UINTN                           InputsOffset;
++  UINTN                           AuditOffset;
+   UINTN                           OutsideOffset;
+   UINTN                           OutsideCapacity;
+   UINTN                           OutsideCount;
+@@ -958,11 +1043,12 @@
+   ExcludedOffset = MAX_UINTN;
+   ExcludedCapacity = 0;
+   InputsOffset = MAX_UINTN;
++  AuditOffset = MAX_UINTN;
+   OutsideOffset = MAX_UINTN;
+   OutsideCapacity = 0;
+   Stage = "ADT validation";
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
+-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset, &AuditOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+@@ -1211,7 +1297,12 @@
+       CpuDeadLoop ();
+     }
+     // No boot service runs between this map and ExitBootServices, so the records and the tables describe the
+-    // memory XNU gets and the free memory outside it.
++    // memory XNU gets and the free memory outside it. Capture the original descriptors before
++    // DarwinDescribeInputs edits the loader's private map. A retry overwrites the previous capture.
++    if (AuditOffset < TreeSize) {
++      PadCaptureEfiMemoryAudit ((UINT8 *)(UINTN)(TreeAddress + AuditOffset),
++                                Map, MapSize, Stride, Version, (UINT32)Attempt + 1);
++    }
+     if (OutsideOffset != MAX_UINTN) {
+       OutsideCount = DarwinOutsideRanges (Map, MapSize, Stride, Address, WindowSize, SIZE_16KB, SIZE_16KB,
+                                           (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);

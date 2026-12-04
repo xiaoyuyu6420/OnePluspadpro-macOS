@@ -1,0 +1,27 @@
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -1004,6 +1004,15 @@ darwin_bo_init(struct tu_device *dev, struct tu_bo **out_bo, uint64_t size,
+ 
+ /* VK_EXT_external_memory_host: the kernel pins the caller's pages (an IOSurface's) as a BO, which is then mapped into the GPU like any
+  * other. The CPU keeps the caller's own mapping, so there is no CPU-map token and the BO is "mapped" at the caller's pointer. */
++static _Thread_local uint32_t tu_darwin_host_import_permissions = 3u;
++
++extern "C" void tu_darwin_set_host_import_permissions(uint32_t permissions);
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_set_host_import_permissions(uint32_t permissions)
++{
++   tu_darwin_host_import_permissions = (permissions == 1u) ? 1u : 3u;
++}
++
+ static VkResult
+ darwin_bo_init_host(struct tu_device *dev, struct tu_bo **out_bo, void *pointer, uint64_t size)
+ {
+@@ -1024,7 +1033,7 @@ darwin_bo_init_host(struct tu_device *dev, struct tu_bo **out_bo, void *pointer,
+       darwin_free_iova(dev, iova, size);
+       return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE, "BoImport failed: 0x%x", kr);
+    }
+-   NativeAdrenoAbiBoMap map = {.handle = reply.handle, .iova = iova, .permissions = 3u, .writeback = 0, .shareability = 2};
++   NativeAdrenoAbiBoMap map = {.handle = reply.handle, .iova = iova, .permissions = tu_darwin_host_import_permissions, .writeback = 0, .shareability = 2};
+    NativeAdrenoAbiBoMapReply mapped = {};
+    kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
+    if (kr != KERN_SUCCESS) {

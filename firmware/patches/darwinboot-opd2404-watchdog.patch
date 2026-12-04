@@ -1,0 +1,37 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -20,6 +20,7 @@
+ #include "WindowSize.h"
+ #include "MemoryWindow.h"
+ #include "LoaderInputs.h"
++#include "PadHandoffWatchdog.h"
+ 
+ #define WINDOW_SIZE  SIZE_256MB
+ // OPD2404 XNU boots with 16 KiB pages and 32 MiB L2 block descriptors.
+@@ -762,7 +763,7 @@
+   Inputs[DARWIN_INPUT_PAYLOAD_DISK].State |= DARWIN_INPUT_VERIFIED;
+ }
+ 
+-#if PAD_PROBE_UFS_FAT
++#if PAD_PROBE_UFS_FAT && !PAD_PROBE_HANDOFF_WATCHDOG
+ // Keep this group in sync with OPD2404's PadProbeResetDxe.
+ STATIC CONST EFI_GUID mPadHandoff = { 0x8b8b01e2, 0xd703, 0x4884, { 0xa4, 0x34, 0x62, 0xa6, 0x52, 0xdb, 0xc1, 0x83 } };
+ 
+@@ -1152,7 +1153,16 @@
+           READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
+   DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
+   DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
+-#if PAD_PROBE_UFS_FAT
++#if PAD_PROBE_HANDOFF_WATCHDOG
++  STATIC EFI_GUID WatchdogGuid = PAD_HANDOFF_WATCHDOG_GUID;
++  PAD_HANDOFF_WATCHDOG_PROTOCOL *Watchdog;
++  Stage = "board watchdog";
++  Status = gBS->LocateProtocol (&WatchdogGuid, NULL, (VOID **)&Watchdog);
++  if (EFI_ERROR (Status)) { goto Fail; }
++  Status = Watchdog->Prepare ();
++  if (EFI_ERROR (Status)) { goto Fail; }
++  Stage = "memory allocation and handoff";
++#elif PAD_PROBE_UFS_FAT
+   PublishPadHandoff ();
+ #endif
+   for (Attempt = 0; Attempt < 3; Attempt++) {

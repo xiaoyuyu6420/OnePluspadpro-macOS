@@ -1,0 +1,432 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -672,12 +672,16 @@
+ struct tu_darwin_host_scope {
+    bool tagged;
+    bool requires_full;
++   bool touches_memory;
+    uint32_t count;
+    uintptr_t ptrs[64];
+    uint32_t modes[64];
+ };
+ void tu_darwin_collect_recorded_scopes(struct tu_device *device, void *submit,
+                                        struct tu_cmd_buffer **buffers, uint32_t count);
++#define TU_DARWIN_NOTE_MEMORY_ACCESS(cmd) ((cmd)->host_scope.touches_memory = true)
++#else
++#define TU_DARWIN_NOTE_MEMORY_ACCESS(cmd) ((void)0)
+ #endif
+ 
+ struct tu_cmd_buffer
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4773,6 +4773,9 @@
+ {
+    tu_frame_event(50,(uintptr_t)cmd_buffer);
+    vk_command_buffer_begin(&cmd_buffer->vk, pBeginInfo);
++#ifdef TU_HAS_DARWIN
++   cmd_buffer->host_scope = {};
++#endif
+ 
+    memset(&cmd_buffer->state, 0, sizeof(cmd_buffer->state));
+    vk_dynamic_graphics_state_init(&cmd_buffer->vk.dynamic_graphics_state);
+@@ -7375,6 +7378,7 @@
+                        const VkSubpassBeginInfo *pSubpassBeginInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+ 
+    if (TU_DEBUG(DYNAMIC)) {
+       vk_common_CmdBeginRenderPass2(commandBuffer, pRenderPassBegin,
+@@ -7479,6 +7483,7 @@
+                      const VkRenderingInfo *pRenderingInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+ 
+    tu_setup_dynamic_render_pass(cmd, pRenderingInfo);
+    tu_setup_dynamic_framebuffer(cmd, pRenderingInfo);
+@@ -8761,6 +8766,7 @@
+ {
+    const struct tu_program_state *program = &cmd->state.program;
+    struct tu_render_pass_state *rp = &cmd->state.rp;
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+ 
+    trace_start_draw(
+       &cmd->rp_trace, &cmd->draw_cs, cmd, draw_count,
+@@ -10094,6 +10100,7 @@
+       tu_emit_event_write<CHIP>(cmd, cs, FD_LABEL);
+    }
+ 
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    cmd->state.total_dispatches++;
+ }
+ 
+@@ -10537,6 +10544,7 @@
+                                    const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+ 
+    cmd->state.predication_active = true;
+ 
+@@ -10653,6 +10661,7 @@
+ {
+    /* Almost the same as tu_write_event, but also allowed in renderpass */
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
+ 
+    uint64_t va = vk_buffer_address(&buffer->vk, dstOffset);
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -2855,6 +2855,7 @@
+ 
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(tu_image, src_image, pBlitImageInfo->srcImage);
+    VK_FROM_HANDLE(tu_image, dst_image, pBlitImageInfo->dstImage);
+ 
+@@ -3056,6 +3057,7 @@
+                          const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(tu_image, dst_image, pCopyBufferToImageInfo->dstImage);
+    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferToImageInfo->srcBuffer);
+ 
+@@ -3264,6 +3266,7 @@
+                          const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(tu_image, src_image, pCopyImageToBufferInfo->srcImage);
+    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyImageToBufferInfo->dstBuffer);
+ 
+@@ -3627,6 +3630,7 @@
+                  const VkCopyImageInfo2 *pCopyImageInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(tu_image, src_image, pCopyImageInfo->srcImage);
+    VK_FROM_HANDLE(tu_image, dst_image, pCopyImageInfo->dstImage);
+ 
+@@ -3900,6 +3904,7 @@
+                   const VkCopyBufferInfo2 *pCopyBufferInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferInfo->srcBuffer);
+    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyBufferInfo->dstBuffer);
+ 
+@@ -3951,6 +3956,7 @@
+                    const void *pData)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
+ 
+    struct tu_cs_memory tmp;
+@@ -4046,6 +4052,8 @@
+                  VkDeviceSize fillSize,
+                  uint32_t data)
+ {
++   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
+ 
+    fillSize = vk_buffer_range(&buffer->vk, dstOffset, fillSize);
+@@ -4062,6 +4070,7 @@
+                     const VkResolveImageInfo2 *pResolveImageInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(tu_image, src_image, pResolveImageInfo->srcImage);
+    VK_FROM_HANDLE(tu_image, dst_image, pResolveImageInfo->dstImage);
+    const struct blit_ops *ops = &r2d_ops<CHIP>;
+@@ -4458,6 +4467,7 @@
+                       const VkImageSubresourceRange *pRanges)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(tu_image, image, image_h);
+ 
+    trace_start_clear_color_image(&cmd->trace, &cmd->cs, cmd, image->vk.format);
+@@ -4500,6 +4510,7 @@
+                              const VkImageSubresourceRange *pRanges)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(tu_image, image, image_h);
+ 
+    trace_start_clear_depth_stencil_image(&cmd->trace, &cmd->cs, cmd,
+@@ -5269,6 +5280,7 @@
+                        const VkClearRect *pRects)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+ 
+    cmd->state.rp.scissor_bounds_disabled = true;
+ 
+diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -898,6 +898,7 @@
+                            VkQueryResultFlags flags)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmdbuf);
+    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
+    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
+    struct tu_cs *cs = &cmdbuf->cs;
+diff --git a/src/freedreno/vulkan/tu_acceleration_structure.cc b/src/freedreno/vulkan/tu_acceleration_structure.cc
+--- a/src/freedreno/vulkan/tu_acceleration_structure.cc
++++ b/src/freedreno/vulkan/tu_acceleration_structure.cc
+@@ -396,6 +396,7 @@
+                                      const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    struct tu_device *device = cmd->device;
+    struct tu_saved_compute_state state;
+ 
+@@ -429,6 +430,7 @@
+ tu_CmdCopyAccelerationStructureKHR(VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureInfoKHR *pInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
+    VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
+    struct tu_saved_compute_state state;
+@@ -469,6 +471,7 @@
+                                            const VkCopyMemoryToAccelerationStructureInfoKHR *pInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
+    struct tu_saved_compute_state state;
+ 
+@@ -506,6 +509,7 @@
+                                            const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   TU_DARWIN_NOTE_MEMORY_ACCESS(cmd);
+    VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
+    struct tu_saved_compute_state state;
+ 
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -516,7 +516,9 @@
+    }
+ 
+ #ifdef TU_HAS_DARWIN
+-   if (perf_pass_index == ~0u && !u_trace_submission_data && !autotune_cs)
++   /* autotune_cs only writes Turnip's internal dev->global_bo->autotune_fence
++    * and never accesses host-imported memory. */
++   if (perf_pass_index == ~0u && !u_trace_submission_data)
+       tu_darwin_collect_recorded_scopes(device, submit, cmd_buffers, cmdbuf_count);
+ #endif
+ 
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -222,6 +222,55 @@
+ 
+ enum { DARWIN_SCOPED_IMPORT_MAX = 64 };
+ static bool darwin_has_opaque_addresses;
++static bool darwin_seen_recorded_imports;
++enum {
++   DARWIN_SCOPE_COLLECT_OK = 0,
++   DARWIN_SCOPE_COLLECT_UNTAGGED_MEM,
++   DARWIN_SCOPE_COLLECT_REQ_FULL,
++   DARWIN_SCOPE_COLLECT_SIMUL,
++   DARWIN_SCOPE_COLLECT_DYN_POOL,
++   DARWIN_SCOPE_COLLECT_OVERFLOW,
++   DARWIN_SCOPE_COLLECT_NO_RECORDER,
++   DARWIN_SCOPE_RESOLVE_OK,
++   DARWIN_SCOPE_RESOLVE_UNTAGGED,
++   DARWIN_SCOPE_RESOLVE_OPAQUE,
++   DARWIN_SCOPE_RESOLVE_NOT_FOUND,
++   DARWIN_SCOPE_RESOLVE_MULTI,
++   DARWIN_SCOPE_RESOLVE_OVERFLOW,
++   DARWIN_SCOPE_STAT_COUNT,
++};
++static uint64_t darwin_scope_stats[DARWIN_SCOPE_STAT_COUNT];
++static bool darwin_scope_stats_registered;
++static void
++darwin_dump_scope_stats(void)
++{
++   fprintf(stderr,
++           "tu-darwin-scoped: collect_ok=%llu untagged_mem=%llu req_full=%llu simul=%llu dyn_pool=%llu c_ovf=%llu no_rec=%llu | "
++           "resolve_ok=%llu untagged=%llu opaque=%llu not_found=%llu multi=%llu r_ovf=%llu\n",
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_COLLECT_OK], __ATOMIC_RELAXED),
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_COLLECT_UNTAGGED_MEM], __ATOMIC_RELAXED),
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_COLLECT_REQ_FULL], __ATOMIC_RELAXED),
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_COLLECT_SIMUL], __ATOMIC_RELAXED),
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_COLLECT_DYN_POOL], __ATOMIC_RELAXED),
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_COLLECT_OVERFLOW], __ATOMIC_RELAXED),
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_COLLECT_NO_RECORDER], __ATOMIC_RELAXED),
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_RESOLVE_OK], __ATOMIC_RELAXED),
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_RESOLVE_UNTAGGED], __ATOMIC_RELAXED),
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_RESOLVE_OPAQUE], __ATOMIC_RELAXED),
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_RESOLVE_NOT_FOUND], __ATOMIC_RELAXED),
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_RESOLVE_MULTI], __ATOMIC_RELAXED),
++           (unsigned long long)__atomic_load_n(&darwin_scope_stats[DARWIN_SCOPE_RESOLVE_OVERFLOW], __ATOMIC_RELAXED));
++}
++static inline void
++darwin_note_scope_stat(unsigned idx)
++{
++   __atomic_fetch_add(&darwin_scope_stats[idx], 1, __ATOMIC_RELAXED);
++   if (!__atomic_load_n(&darwin_scope_stats_registered, __ATOMIC_RELAXED) &&
++       !__atomic_exchange_n(&darwin_scope_stats_registered, true, __ATOMIC_ACQ_REL)) {
++      if (getenv("TU_DARWIN_SCOPED_STATS"))
++         atexit(darwin_dump_scope_stats);
++   }
++}
+ extern "C" __attribute__((visibility("default"))) void tu_darwin_disable_recorded_imports(void);
+ extern "C" __attribute__((visibility("default"))) void tu_darwin_disable_recorded_imports(void)
+ {
+@@ -258,6 +307,7 @@
+ {
+    if (!raw)
+       return;
++   __atomic_store_n(&darwin_seen_recorded_imports, true, __ATOMIC_RELEASE);
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, (VkCommandBuffer)(uintptr_t)raw);
+    pthread_mutex_lock(&cmd->device->submit_mutex);
+    tu_darwin_host_scope *scope = &cmd->host_scope;
+@@ -1351,16 +1401,44 @@
+    auto *scope = &static_cast<tu_darwin_queue_submit *>(opaque)->host_scope;
+    if (!count)
+       return;
++   bool any_tagged = false;
+    for (uint32_t i = 0; i < count; ++i) {
+       const auto &part = buffers[i]->host_scope;
+-      if (!part.tagged || part.requires_full ||
+-          (buffers[i]->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
++      if (part.requires_full) {
++         darwin_note_scope_stat(DARWIN_SCOPE_COLLECT_REQ_FULL);
++         return;
++      }
++      if (buffers[i]->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) {
++         darwin_note_scope_stat(DARWIN_SCOPE_COLLECT_SIMUL);
+          return;
+-      for (unsigned k = 0; k < part.count; ++k)
+-         if (!darwin_append_host_import(scope, part.ptrs[k], part.modes[k]))
++      }
++      if (buffers[i]->vk.pool == vk_command_pool_from_handle(device->dynamic_rendering_pool)) {
++         darwin_note_scope_stat(DARWIN_SCOPE_COLLECT_DYN_POOL);
++         return;
++      }
++      if (!part.tagged) {
++         /* Auxiliary barrier/timestamp command buffers that record no render,
++          * compute, or transfer work cannot access host-imported memory. */
++         if (part.touches_memory) {
++            darwin_note_scope_stat(DARWIN_SCOPE_COLLECT_UNTAGGED_MEM);
++            return;
++         }
++         continue;
++      }
++      any_tagged = true;
++      for (unsigned k = 0; k < part.count; ++k) {
++         if (!darwin_append_host_import(scope, part.ptrs[k], part.modes[k])) {
++            darwin_note_scope_stat(DARWIN_SCOPE_COLLECT_OVERFLOW);
+             return;
++         }
++      }
++   }
++   if (!any_tagged && !__atomic_load_n(&darwin_seen_recorded_imports, __ATOMIC_ACQUIRE)) {
++      darwin_note_scope_stat(DARWIN_SCOPE_COLLECT_NO_RECORDER);
++      return;
+    }
+    scope->tagged = true;
++   darwin_note_scope_stat(DARWIN_SCOPE_COLLECT_OK);
+ }
+ 
+ static void
+@@ -1636,49 +1714,58 @@
+                              unsigned *out_count)
+ {
+    *out_count = 0;
+-   if (!scope.tagged || __atomic_load_n(&darwin_has_opaque_addresses, __ATOMIC_ACQUIRE))
++   if (!scope.tagged) {
++      darwin_note_scope_stat(DARWIN_SCOPE_RESOLVE_UNTAGGED);
+       return false;
++   }
++   if (__atomic_load_n(&darwin_has_opaque_addresses, __ATOMIC_ACQUIRE)) {
++      darwin_note_scope_stat(DARWIN_SCOPE_RESOLVE_OPAQUE);
++      return false;
++   }
+ 
+    unsigned n = 0;
+    pthread_mutex_lock(&darwin_host_imports_lock);
+    for (uint32_t i = 0; i < scope.count; i++) {
+       const uintptr_t ptr = scope.ptrs[i];
+-      const struct darwin_host_import_entry *found = NULL;
++      unsigned matches = 0;
+       for (unsigned j = darwin_host_import_count; j-- > 0;) {
+          const struct darwin_host_import_entry *e = &darwin_host_imports[j];
+-         if (e->dev == dev && ptr >= e->base && (uint64_t)(ptr - e->base) < e->size) {
+-            // Multiple native mappings can cover one CPU pointer. Only an
+-            // unambiguous live import can be represented by a single handle.
+-            if (found && found->handle != e->handle) {
++         if (e->dev != dev || ptr < e->base || (uint64_t)(ptr - e->base) >= e->size)
++            continue;
++         ++matches;
++         const uint32_t mode = (e->permissions == 1u) ? 1u : scope.modes[i];
++         bool dup = false;
++         for (unsigned k = 0; k < n; k++) {
++            if (out[k].handle == e->handle) {
++               out[k].bytes = (out[k].bytes == 3u || mode == 3u) ? 3u : 1u;
++               dup = true;
++               break;
++            }
++         }
++         if (!dup) {
++            if (n >= DARWIN_SCOPED_IMPORT_MAX) {
+                pthread_mutex_unlock(&darwin_host_imports_lock);
++               darwin_note_scope_stat(DARWIN_SCOPE_RESOLVE_OVERFLOW);
+                return false;
+             }
+-            found = e;
++            out[n++] = (NativeAdrenoAbiSubmitBuffer) {
++               .handle = e->handle,
++               .iova = 0,
++               .bytes = mode,
++            };
+          }
+       }
+-      if (!found) {
++      if (!matches) {
+          pthread_mutex_unlock(&darwin_host_imports_lock);
++         darwin_note_scope_stat(DARWIN_SCOPE_RESOLVE_NOT_FOUND);
+          return false;
+       }
+-      const uint32_t mode = (found->permissions == 1u) ? 1u : scope.modes[i];
+-      bool dup = false;
+-      for (unsigned k = 0; k < n; k++) {
+-         if (out[k].handle == found->handle) {
+-            out[k].bytes = (out[k].bytes == 3u || mode == 3u) ? 3u : 1u;
+-            dup = true;
+-            break;
+-         }
+-      }
+-      if (!dup) {
+-         out[n++] = (NativeAdrenoAbiSubmitBuffer) {
+-            .handle = found->handle,
+-            .iova = 0,
+-            .bytes = mode,
+-         };
+-      }
++      if (matches > 1)
++         darwin_note_scope_stat(DARWIN_SCOPE_RESOLVE_MULTI);
+    }
+    pthread_mutex_unlock(&darwin_host_imports_lock);
+    *out_count = n;
++   darwin_note_scope_stat(DARWIN_SCOPE_RESOLVE_OK);
+    return true;
+ }
+ 

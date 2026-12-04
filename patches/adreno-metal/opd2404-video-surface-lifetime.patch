@@ -1,0 +1,71 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1110,7 +1110,6 @@
+ @property(nonatomic,strong) id<MTLTexture> parent;
+ @property(nonatomic,strong) id<MTLHeap> parentHeap;
+ @property(nonatomic) NSUInteger heapOffset;
+-@property(nonatomic) BOOL counted;   // its surface counted in use (countUse)
+ - (void)countUse;
+ @end
+ // The render server counts the surfaces it textures in use while the textures live (countUse).
+@@ -1435,8 +1434,27 @@
+ }
+ @implementation NBTexture {
+  uint8_t _purgeCounted;   // as NBBuffer's
+-}
+-- (BOOL)purgeHold:(BOOL)hold {if(hold)return nmb_texture_hold(_handle);nmb_texture_unhold(_handle);return NO;}
++ bool _initialSurfaceUse;
++ bool _planarVideoUse;
++}
++- (BOOL)purgeHold:(BOOL)hold {
++ // Keep decoded surfaces in use through every command that references them.
++ if(_planarVideoUse) {
++  if(hold) {
++   IOSurfaceIncrementUseCount(_surface);
++   if(__atomic_exchange_n(&_initialSurfaceUse,false,__ATOMIC_ACQ_REL))IOSurfaceDecrementUseCount(_surface);
++  } else {
++   IOSurfaceDecrementUseCount(_surface);
++   static std::atomic<unsigned> completions{0};
++   const unsigned count=completions.fetch_add(1,std::memory_order_relaxed)+1;
++   if(count==1 || count==64 || count==1024)
++    os_log(OS_LOG_DEFAULT,"caihong completed video surface uses: %{public}u",count);
++  }
++ }
++ if(hold)return nmb_texture_hold(_handle);
++ nmb_texture_unhold(_handle);
++ return NO;
++}
+ - (NSUInteger)allocatedSize {return nmb_texture_allocated_size(_handle);}
+ - (BOOL)isAliasable {return nmb_texture_is_aliasable(_handle);}
+ - (void)makeAliasable {if(!nmb_texture_make_aliasable(_handle))NBLOG(@"native-metal: texture makeAliasable: %@",lastError());}
+@@ -1447,11 +1465,28 @@
+ - (void)dealloc {
+  DetailSpan timing(5,(uintptr_t)_handle);
+  if(_purgeCounted)countPurgeable(_purgeCounted,0,nmb_texture_allocated_size(_handle));
+- nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}
++ nmb_texture_release(_handle);if(_surface){if(__atomic_load_n(&_initialSurfaceUse,__ATOMIC_ACQUIRE))IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}
+  // What it was made of (a viewed texture, a buffer, a heap) may be discarded now: the age timer runs again if that waits for it.
+  if(_parent || _parentHeap || _buffer)armPurgeAge();
+ }
+-- (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
++- (void)countUse {
++ if(!_surface || !gCountsSurfaceUse || __atomic_load_n(&_initialSurfaceUse,__ATOMIC_ACQUIRE))return;
++ const OSType format = IOSurfaceGetPixelFormat(_surface);
++ static std::atomic<unsigned> largeTextures{0};
++ const size_t bytes=IOSurfaceGetAllocSize(_surface);
++ if(bytes>=(4u<<20)) {
++  const unsigned n=largeTextures.fetch_add(1,std::memory_order_relaxed)+1;
++  if(n<=4 || n==32 || n==128 || n==256 || n==512)
++   os_log(OS_LOG_DEFAULT,"caihong large surface: n=%{public}u format=%{public}08x planes=%{public}u kib=%{public}llu",
++          n,(unsigned)format,(unsigned)IOSurfaceGetPlaneCount(_surface),(unsigned long long)(bytes>>10));
++ }
++ // A cached video texture can outlive the last GPU use of its decoder pool entry.
++ // Keep the existing lifetime for scanout and ordinary window backing surfaces.
++ _planarVideoUse = IOSurfaceGetPlaneCount(_surface)==2 &&
++     (format=='420v' || format=='420f' || format=='x420' || format=='xf20');
++ IOSurfaceIncrementUseCount(_surface);
++ __atomic_store_n(&_initialSurfaceUse,true,__ATOMIC_RELEASE);
++}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
+ - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
+ - (NSUInteger)width {return _descriptor.width;}

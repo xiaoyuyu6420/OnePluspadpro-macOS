@@ -1,0 +1,883 @@
+//! Rules 1, 2, 3, 4, 7, 8: Resource lifecycle, Heap aliasing, Bindless descriptor pool,
+//! `useResource`/`useHeap` residency leases, completion-gated retirement, and bounded memory pools.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use native_metal_schema::{
+    visibility_flags, CoherencyMode, ImageLayout, NmFenceToken, NmGpuAddress,
+    NmResourceDescriptor, NmResourceToken, NmRetireRecord, NmVisibilityContract, ResourceKind,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryLimits {
+    pub max_resident_bytes: u64,
+    pub max_inflight_batches: usize,
+    pub max_reclaimable_pool_bytes: u64,
+    pub max_bindless_descriptors: u32,
+}
+
+impl Default for MemoryLimits {
+    fn default() -> Self {
+        Self {
+            max_resident_bytes: 512 * 1024 * 1024,         // 512 MiB default cap
+            max_inflight_batches: 64,
+            max_reclaimable_pool_bytes: 128 * 1024 * 1024, // 128 MiB bounded reclaim pool
+            max_bindless_descriptors: 16_384,
+        }
+    }
+}
+
+/// Memory breakdown matching `06_FINAL_ACCEPTANCE_MATRIX.md` Section 7.2.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryAccounting {
+    pub allocated_bytes: u64,
+    pub resident_bytes: u64,
+    pub inflight_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub retired_count: u64,
+    pub active_resource_count: usize,
+    pub external_iosurface_count: usize,
+    pub external_iosurface_bytes: u64,
+    pub bindless_slots_live: u32,
+    pub bindless_slots_pending_retire: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceLifecycleState {
+    Live,
+    PendingDestroy,
+    Destroyed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapSubRange {
+    pub heap_token: NmResourceToken,
+    pub offset: u64,
+    pub size: u64,
+}
+
+impl HeapSubRange {
+    pub const fn overlaps(&self, other: &Self) -> bool {
+        if self.heap_token.id != other.heap_token.id
+            || self.heap_token.generation != other.heap_token.generation
+        {
+            return false;
+        }
+        let Some(a_end) = self.offset.checked_add(self.size) else {
+            return true;
+        };
+        let Some(b_end) = other.offset.checked_add(other.size) else {
+            return true;
+        };
+        self.offset < b_end && other.offset < a_end
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AliasDomain {
+    /// Standalone resource or view tree rooted at a non-heap backing resource.
+    WholeRoot(NmResourceToken),
+    /// An `MTLHeap` itself (aliases every sub-resource and direct view rooted at this heap).
+    WholeHeap(NmResourceToken),
+    /// A non-range child/view rooted at a heap (aliases only `WholeHeap(heap_token)` and its own subtree).
+    HeapUnrangedChild {
+        heap_token: NmResourceToken,
+        subtree_root: NmResourceToken,
+    },
+    /// Specific sub-range (or view thereof) within `range.heap_token`.
+    HeapRange(HeapSubRange),
+}
+
+#[derive(Debug, Clone)]
+pub struct ManagedResource {
+    pub descriptor: NmResourceDescriptor,
+    pub state: ResourceLifecycleState,
+    pub active_leases: u32,
+    /// Per-domain max in-flight fence (`(domain_kind << 32) | domain_id -> NmFenceToken`),
+    /// preventing cross-queue fence ordering confusion during out-of-order retirement.
+    pub last_use_fences: BTreeMap<u64, NmFenceToken>,
+    pub parent_token: Option<NmResourceToken>,
+    pub heap_range: Option<HeapSubRange>,
+    /// Precomputed root ancestor along the immutable `parent_token` chain (zero hot-path walk).
+    pub root_token: NmResourceToken,
+    /// Precomputed `root_token.kind == ResourceKind::Heap`.
+    pub root_is_heap: bool,
+    /// Precomputed innermost `HeapSubRange` normalized to the root heap (zero hot-path walk).
+    pub effective_heap_range: Option<HeapSubRange>,
+    /// Precomputed alias domain for O(1) hazard and aliasing queries.
+    pub alias_domain: AliasDomain,
+    pub aliasable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceError {
+    InvalidToken,
+    DuplicateToken(NmResourceToken),
+    StaleGeneration { expected: u64, got: u64 },
+    ResourceNotLive(NmResourceToken),
+    ParentNotLive(NmResourceToken),
+    QuotaExceeded(&'static str),
+    AlignmentInvalid { align: u32 },
+    RangeOutOfBounds,
+    DescriptorPoolExhausted,
+    DoubleDestroy(NmResourceToken),
+    UseBeforeRetire,
+}
+
+/// Rule 2: Bindless descriptor slot pool with strict completion-gated recycling.
+/// A freed slot cannot be reallocated until GPU completion reaches its retirement `NmFenceToken`.
+#[derive(Debug)]
+pub struct BindlessDescriptorPool {
+    capacity: u32,
+    next_fresh: u32,
+    free_list: VecDeque<u32>,
+    pending_retire: VecDeque<(u32, NmFenceToken)>,
+    live_slots: BTreeSet<u32>,
+}
+
+impl BindlessDescriptorPool {
+    pub fn new(capacity: u32) -> Self {
+        Self {
+            capacity,
+            next_fresh: 0,
+            free_list: VecDeque::new(),
+            pending_retire: VecDeque::new(),
+            live_slots: BTreeSet::new(),
+        }
+    }
+
+    pub fn allocate(&mut self) -> Result<u32, ResourceError> {
+        let slot = if let Some(reused) = self.free_list.pop_front() {
+            reused
+        } else if self.next_fresh < self.capacity {
+            let s = self.next_fresh;
+            self.next_fresh += 1;
+            s
+        } else {
+            return Err(ResourceError::DescriptorPoolExhausted);
+        };
+        self.live_slots.insert(slot);
+        Ok(slot)
+    }
+
+    /// Schedule descriptor slot for recycling ONLY once `fence` is completed by the GPU.
+    pub fn release_after_fence(&mut self, slot: u32, fence: NmFenceToken) -> Result<(), ResourceError> {
+        if !self.live_slots.remove(&slot) {
+            return Err(ResourceError::InvalidToken);
+        }
+        self.pending_retire.push_back((slot, fence));
+        Ok(())
+    }
+
+    /// Reclaim slots whose retirement fence has been reached.
+    pub fn retire(&mut self, completed_fence: NmFenceToken) -> usize {
+        let mut reclaimed = 0usize;
+        let mut remaining = VecDeque::with_capacity(self.pending_retire.len());
+        while let Some((slot, fence)) = self.pending_retire.pop_front() {
+            if fence.is_reached_by(&completed_fence) {
+                self.free_list.push_back(slot);
+                reclaimed += 1;
+            } else {
+                remaining.push_back((slot, fence));
+            }
+        }
+        self.pending_retire = remaining;
+        reclaimed
+    }
+
+    /// After GPU reset, all pre-reset pending slots can be safely recycled immediately.
+    pub fn reset_on_device_lost(&mut self) -> usize {
+        let mut reclaimed = 0usize;
+        while let Some((slot, _)) = self.pending_retire.pop_front() {
+            self.free_list.push_back(slot);
+            reclaimed += 1;
+        }
+        reclaimed
+    }
+
+    pub fn live_count(&self) -> u32 {
+        self.live_slots.len() as u32
+    }
+
+    pub fn pending_retire_count(&self) -> u32 {
+        self.pending_retire.len() as u32
+    }
+}
+
+/// Rule 3: Explicit residency lease set (`useResource`, `useHeap`, indirect bindings)
+/// owned by an in-flight command batch until GPU completion retires it.
+#[derive(Debug, Default, Clone)]
+pub struct ResourceLeaseSet {
+    leases: BTreeMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
+}
+
+impl ResourceLeaseSet {
+    pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
+        self.leases
+            .entry((token.id, token.generation))
+            .and_modify(|(_, mask)| *mask |= access_mask)
+            .or_insert((token, access_mask));
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (NmResourceToken, u32)> + '_ {
+        self.leases.values().copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.leases.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.leases.is_empty()
+    }
+}
+
+/// Central resource lifecycle registry enforcing Rules 1, 2, 3, 4, 7, 8.
+#[derive(Debug)]
+pub struct ResourceRegistry {
+    address_space_generation: u64,
+    limits: MemoryLimits,
+    resources: BTreeMap<u64, ManagedResource>,
+    pending_retire_records: VecDeque<NmRetireRecord>,
+    descriptors: BindlessDescriptorPool,
+    retired_total: u64,
+}
+
+impl ResourceRegistry {
+    pub fn new(address_space_generation: u64, limits: MemoryLimits) -> Self {
+        let desc_cap = limits.max_bindless_descriptors;
+        Self {
+            address_space_generation,
+            limits,
+            resources: BTreeMap::new(),
+            pending_retire_records: VecDeque::new(),
+            descriptors: BindlessDescriptorPool::new(desc_cap),
+            retired_total: 0,
+        }
+    }
+
+    pub const fn address_space_generation(&self) -> u64 {
+        self.address_space_generation
+    }
+
+    pub fn descriptors_mut(&mut self) -> &mut BindlessDescriptorPool {
+        &mut self.descriptors
+    }
+
+    pub fn register_resource(
+        &mut self,
+        descriptor: NmResourceDescriptor,
+        parent_token: Option<NmResourceToken>,
+        heap_range: Option<HeapSubRange>,
+    ) -> Result<NmResourceToken, ResourceError> {
+        if descriptor.token.id == 0 {
+            return Err(ResourceError::InvalidToken);
+        }
+        if self.resources.contains_key(&descriptor.token.id) {
+            return Err(ResourceError::DuplicateToken(descriptor.token));
+        }
+        if descriptor.gpu_addr.address_space_generation != self.address_space_generation {
+            return Err(ResourceError::StaleGeneration {
+                expected: self.address_space_generation,
+                got: descriptor.gpu_addr.address_space_generation,
+            });
+        }
+        if descriptor.gpu_addr.align_bytes == 0
+            || !descriptor.gpu_addr.align_bytes.is_power_of_two()
+            || descriptor.gpu_addr.va % u64::from(descriptor.gpu_addr.align_bytes) != 0
+        {
+            return Err(ResourceError::AlignmentInvalid {
+                align: descriptor.gpu_addr.align_bytes,
+            });
+        }
+        if descriptor
+            .gpu_addr
+            .va
+            .checked_add(descriptor.gpu_addr.size_bytes)
+            .is_none()
+        {
+            return Err(ResourceError::RangeOutOfBounds);
+        }
+
+        // Validate parent liveness for views and heap sub-allocations, and precompute
+        // immutable alias-domain metadata once at registration time (zero hot-path walks).
+        let (root_token, root_is_heap, effective_heap_range, alias_domain) =
+            if let Some(parent) = parent_token {
+                let p = self
+                    .resources
+                    .get(&parent.id)
+                    .ok_or(ResourceError::ParentNotLive(parent))?;
+                if p.descriptor.token != parent || p.state != ResourceLifecycleState::Live {
+                    return Err(ResourceError::ParentNotLive(parent));
+                }
+                if let Some(range) = heap_range {
+                    let end = range
+                        .offset
+                        .checked_add(range.size)
+                        .ok_or(ResourceError::RangeOutOfBounds)?;
+                    if end > p.descriptor.gpu_addr.size_bytes {
+                        return Err(ResourceError::RangeOutOfBounds);
+                    }
+                }
+                let eff_hr = match (p.effective_heap_range, heap_range) {
+                    // Nested sub-allocation (`Heap -> SubA [-> offset View] -> SubB`): normalize
+                    // offset into the root heap using the parent's live VA offset when available.
+                    (Some(parent_hr), Some(child_hr)) => {
+                        let base_off = self
+                            .get_any(parent_hr.heap_token)
+                            .and_then(|h| p.descriptor.gpu_addr.va.checked_sub(h.descriptor.gpu_addr.va))
+                            .unwrap_or(parent_hr.offset);
+                        let abs_off = base_off
+                            .checked_add(child_hr.offset)
+                            .ok_or(ResourceError::RangeOutOfBounds)?;
+                        Some(HeapSubRange {
+                            heap_token: parent_hr.heap_token,
+                            offset: abs_off,
+                            size: child_hr.size,
+                        })
+                    }
+                    (Some(parent_hr), None) => Some(parent_hr),
+                    (None, Some(child_hr)) if p.root_is_heap => {
+                        let base_off = self
+                            .get_any(p.root_token)
+                            .and_then(|h| p.descriptor.gpu_addr.va.checked_sub(h.descriptor.gpu_addr.va))
+                            .unwrap_or(0);
+                        let abs_off = base_off
+                            .checked_add(child_hr.offset)
+                            .ok_or(ResourceError::RangeOutOfBounds)?;
+                        Some(HeapSubRange {
+                            heap_token: p.root_token,
+                            offset: abs_off,
+                            size: child_hr.size,
+                        })
+                    }
+                    (None, Some(child_hr)) => Some(child_hr),
+                    (None, None) => None,
+                };
+                let domain = if let Some(hr) = eff_hr {
+                    AliasDomain::HeapRange(hr)
+                } else if p.root_is_heap {
+                    match p.alias_domain {
+                        AliasDomain::HeapUnrangedChild {
+                            heap_token,
+                            subtree_root,
+                        } => AliasDomain::HeapUnrangedChild {
+                            heap_token,
+                            subtree_root,
+                        },
+                        _ => AliasDomain::HeapUnrangedChild {
+                            heap_token: p.root_token,
+                            subtree_root: descriptor.token,
+                        },
+                    }
+                } else {
+                    AliasDomain::WholeRoot(p.root_token)
+                };
+                (p.root_token, p.root_is_heap, eff_hr, domain)
+            } else {
+                let is_heap = descriptor.token.kind == ResourceKind::Heap as u16;
+                let domain = if let Some(hr) = heap_range {
+                    AliasDomain::HeapRange(hr)
+                } else if is_heap {
+                    AliasDomain::WholeHeap(descriptor.token)
+                } else {
+                    AliasDomain::WholeRoot(descriptor.token)
+                };
+                (descriptor.token, is_heap, heap_range, domain)
+            };
+
+        // Enforce bounded resident memory quota for owned (non-suballocated) allocations.
+        if heap_range.is_none() && parent_token.is_none() {
+            let current = self.accounting().resident_bytes;
+            let next = current
+                .checked_add(descriptor.gpu_addr.size_bytes)
+                .ok_or(ResourceError::QuotaExceeded("resident_bytes overflow"))?;
+            if next > self.limits.max_resident_bytes {
+                return Err(ResourceError::QuotaExceeded("max_resident_bytes"));
+            }
+        }
+
+        let token = descriptor.token;
+        self.resources.insert(
+            token.id,
+            ManagedResource {
+                descriptor,
+                state: ResourceLifecycleState::Live,
+                active_leases: 0,
+                last_use_fences: BTreeMap::new(),
+                parent_token,
+                heap_range,
+                root_token,
+                root_is_heap,
+                effective_heap_range,
+                alias_domain,
+                aliasable: false,
+            },
+        );
+        Ok(token)
+    }
+
+    /// Marks a heap-backed sub-resource as aliasable (`-[MTLResource makeAliasable]`).
+    /// For standalone (non-heap) resources this is a Metal-compliant no-op returning `Ok(false)`.
+    pub fn mark_aliasable(&mut self, token: NmResourceToken) -> Result<bool, ResourceError> {
+        let entry = self
+            .resources
+            .get_mut(&token.id)
+            .ok_or(ResourceError::InvalidToken)?;
+        if entry.descriptor.token != token || entry.state != ResourceLifecycleState::Live {
+            return Err(ResourceError::ResourceNotLive(token));
+        }
+        if entry.heap_range.is_some() {
+            entry.aliasable = true;
+            entry.descriptor.visibility.capability_flags |= visibility_flags::ALIASED_IN_HEAP;
+        }
+        Ok(entry.aliasable)
+    }
+
+    pub fn is_aliasable(&self, token: NmResourceToken) -> Result<bool, ResourceError> {
+        Ok(self.get_live(token)?.aliasable)
+    }
+
+    pub fn create_heap_subresource(
+        &mut self,
+        heap_token: NmResourceToken,
+        sub_token: NmResourceToken,
+        offset: u64,
+        size_bytes: u64,
+        align_bytes: u32,
+        layout: ImageLayout,
+        pixel_format: u16,
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+    ) -> Result<NmResourceToken, ResourceError> {
+        let heap = self
+            .resources
+            .get(&heap_token.id)
+            .ok_or(ResourceError::ParentNotLive(heap_token))?
+            .clone();
+        if heap.descriptor.token != heap_token || heap.state != ResourceLifecycleState::Live {
+            return Err(ResourceError::ParentNotLive(heap_token));
+        }
+        if align_bytes == 0 || !align_bytes.is_power_of_two() || offset % u64::from(align_bytes) != 0 {
+            return Err(ResourceError::AlignmentInvalid { align: align_bytes });
+        }
+        let va = heap
+            .descriptor
+            .gpu_addr
+            .va
+            .checked_add(offset)
+            .ok_or(ResourceError::RangeOutOfBounds)?;
+        let end = offset
+            .checked_add(size_bytes)
+            .ok_or(ResourceError::RangeOutOfBounds)?;
+        if end > heap.descriptor.gpu_addr.size_bytes {
+            return Err(ResourceError::RangeOutOfBounds);
+        }
+
+        let mut vis = heap.descriptor.visibility;
+        vis.capability_flags |= visibility_flags::ALIASED_IN_HEAP;
+
+        let desc = NmResourceDescriptor {
+            token: sub_token,
+            gpu_addr: NmGpuAddress {
+                va,
+                address_space_generation: self.address_space_generation,
+                size_bytes,
+                align_bytes,
+                flags: heap.descriptor.gpu_addr.flags,
+            },
+            visibility: vis,
+            layout: layout as u16,
+            pixel_format,
+            width,
+            height,
+            stride_bytes,
+        };
+        let range = HeapSubRange {
+            heap_token,
+            offset,
+            size: size_bytes,
+        };
+        self.register_resource(desc, Some(heap_token), Some(range))
+    }
+
+    pub fn get_live(&self, token: NmResourceToken) -> Result<&ManagedResource, ResourceError> {
+        let res = self
+            .resources
+            .get(&token.id)
+            .ok_or(ResourceError::InvalidToken)?;
+        if res.descriptor.token != token || res.state != ResourceLifecycleState::Live {
+            return Err(ResourceError::ResourceNotLive(token));
+        }
+        if res.descriptor.gpu_addr.address_space_generation != self.address_space_generation {
+            return Err(ResourceError::StaleGeneration {
+                expected: self.address_space_generation,
+                got: res.descriptor.gpu_addr.address_space_generation,
+            });
+        }
+        Ok(res)
+    }
+
+    pub fn get_any(&self, token: NmResourceToken) -> Option<&ManagedResource> {
+        self.resources
+            .get(&token.id)
+            .filter(|r| r.descriptor.token == token)
+    }
+
+    fn fence_domain_key(f: &NmFenceToken) -> u64 {
+        (u64::from(f.backend_kind) << 32) | u64::from(f.ctx_id)
+    }
+
+    /// Return the precomputed physical aliasing domain for `token` in O(1) with zero heap allocation.
+    #[inline]
+    pub fn alias_domain(&self, token: NmResourceToken) -> AliasDomain {
+        self.get_any(token)
+            .map(|res| res.alias_domain)
+            .unwrap_or(AliasDomain::WholeRoot(token))
+    }
+
+    /// True if any strict ancestor of `token` has effective heap sub-range `(offset, size)` on `heap_token`.
+    pub fn has_ancestor_with_heap_range(
+        &self,
+        token: NmResourceToken,
+        heap_token: NmResourceToken,
+        offset: u64,
+        size: u64,
+    ) -> bool {
+        let mut slow = self.get_any(token).and_then(|r| r.parent_token);
+        let mut fast = slow.and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+        let matches = |tok: NmResourceToken| -> bool {
+            self.get_any(tok)
+                .and_then(|r| r.effective_heap_range)
+                .is_some_and(|hr| {
+                    hr.heap_token.id == heap_token.id
+                        && hr.heap_token.generation == heap_token.generation
+                        && hr.offset == offset
+                        && hr.size == size
+                })
+        };
+        while let Some(tok) = slow {
+            if matches(tok) {
+                return true;
+            }
+            if fast.is_some_and(matches) {
+                return true;
+            }
+            if fast == Some(tok) {
+                break;
+            }
+            slow = self.get_any(tok).and_then(|r| r.parent_token);
+            fast = fast
+                .and_then(|t| self.get_any(t).and_then(|r| r.parent_token))
+                .and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+        }
+        false
+    }
+
+    fn is_ancestor_of(&self, potential_ancestor: NmResourceToken, token: NmResourceToken) -> bool {
+        let mut slow = self.get_any(token).and_then(|r| r.parent_token);
+        let mut fast = slow.and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+        while let Some(tok) = slow {
+            if tok == potential_ancestor {
+                return true;
+            }
+            if fast == Some(potential_ancestor) {
+                return true;
+            }
+            if fast == Some(tok) {
+                break;
+            }
+            slow = self.get_any(tok).and_then(|r| r.parent_token);
+            fast = fast
+                .and_then(|t| self.get_any(t).and_then(|r| r.parent_token))
+                .and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+        }
+        false
+    }
+
+    /// Acquire leases for a batch, automatically retaining the full ancestor chain
+    /// (`View -> Texture -> Heap`) (Rule 3) without temporary heap allocations, while
+    /// guarding against token-reuse cycles via Floyd's tortoise-and-hare detection.
+    pub fn prepare_leases(
+        &self,
+        requested: &ResourceLeaseSet,
+    ) -> Result<ResourceLeaseSet, ResourceError> {
+        let mut expanded = ResourceLeaseSet::default();
+        for (token, access) in requested.iter() {
+            let first = self.get_live(token)?;
+            expanded.add(token, access);
+            let mut slow = first.parent_token;
+            let mut fast = slow.and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+            while let Some(anc) = slow {
+                if anc == token {
+                    break;
+                }
+                let anc_res = self.get_live(anc)?;
+                expanded.add(anc, access);
+                if fast == Some(anc) {
+                    break;
+                }
+                slow = anc_res.parent_token;
+                fast = fast
+                    .and_then(|t| self.get_any(t).and_then(|r| r.parent_token))
+                    .and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+            }
+        }
+        for (token, _) in expanded.iter() {
+            let entry = self
+                .resources
+                .get(&token.id)
+                .ok_or(ResourceError::InvalidToken)?;
+            entry
+                .active_leases
+                .checked_add(1)
+                .ok_or(ResourceError::QuotaExceeded("active_leases overflow"))?;
+        }
+        Ok(expanded)
+    }
+
+    pub fn commit_prepared_leases(
+        &mut self,
+        expanded: &ResourceLeaseSet,
+        submit_fence: NmFenceToken,
+    ) {
+        let dkey = Self::fence_domain_key(&submit_fence);
+        for (token, _) in expanded.iter() {
+            if let Some(entry) = self.resources.get_mut(&token.id) {
+                entry.active_leases = entry.active_leases.saturating_add(1);
+                entry
+                    .last_use_fences
+                    .entry(dkey)
+                    .and_modify(|existing| {
+                        if submit_fence.value > existing.value {
+                            *existing = submit_fence;
+                        }
+                    })
+                    .or_insert(submit_fence);
+            }
+        }
+    }
+
+    pub fn acquire_leases(
+        &mut self,
+        requested: &ResourceLeaseSet,
+        submit_fence: NmFenceToken,
+    ) -> Result<ResourceLeaseSet, ResourceError> {
+        let expanded = self.prepare_leases(requested)?;
+        self.commit_prepared_leases(&expanded, submit_fence);
+        Ok(expanded)
+    }
+
+    /// Mark resource for destruction. If in-flight (Rule 4), transitions to `PendingDestroy`
+    /// and is NOT freed until GPU completion retires all leases.
+    pub fn request_destroy(&mut self, token: NmResourceToken) -> Result<bool, ResourceError> {
+        let entry = self
+            .resources
+            .get_mut(&token.id)
+            .ok_or(ResourceError::InvalidToken)?;
+        if entry.descriptor.token != token {
+            return Err(ResourceError::InvalidToken);
+        }
+        match entry.state {
+            ResourceLifecycleState::Destroyed => return Err(ResourceError::DoubleDestroy(token)),
+            ResourceLifecycleState::PendingDestroy => return Ok(false),
+            ResourceLifecycleState::Live => {}
+        }
+
+        if entry.active_leases == 0 {
+            entry.state = ResourceLifecycleState::Destroyed;
+            self.resources.remove(&token.id);
+            self.retired_total += 1;
+            Ok(true) // Immediately freed because zero GPU leases exist
+        } else {
+            entry.state = ResourceLifecycleState::PendingDestroy;
+            for &fence in entry.last_use_fences.values() {
+                self.pending_retire_records.push_back(NmRetireRecord {
+                    fence,
+                    resource_token: token,
+                });
+            }
+            Ok(false) // Deferred until GPU completion
+        }
+    }
+
+    /// Release batch leases upon GPU completion (Rule 4). Returns tokens physically retired.
+    /// Correctly handles multi-queue out-of-order completion by tracking per-domain fences
+    /// AND retiring once `active_leases == 0` with all domain fences reached.
+    pub fn release_leases_on_completion(
+        &mut self,
+        leases: &ResourceLeaseSet,
+        completed_fence: NmFenceToken,
+    ) -> Vec<NmResourceToken> {
+        let mut freed = Vec::new();
+        for (token, _) in leases.iter() {
+            let mut should_remove = false;
+            if let Some(entry) = self.resources.get_mut(&token.id) {
+                if entry.descriptor.token == token {
+                    entry.active_leases = entry.active_leases.saturating_sub(1);
+                    entry
+                        .last_use_fences
+                        .retain(|_, f| !f.is_reached_by(&completed_fence));
+                    if entry.state == ResourceLifecycleState::PendingDestroy
+                        && entry.active_leases == 0
+                        && entry.last_use_fences.is_empty()
+                    {
+                        entry.state = ResourceLifecycleState::Destroyed;
+                        should_remove = true;
+                    }
+                }
+            }
+            if should_remove {
+                self.resources.remove(&token.id);
+                self.retired_total += 1;
+                freed.push(token);
+            }
+        }
+        self.descriptors.retire(completed_fence);
+        self.sweep_pending_retire_records(completed_fence);
+        freed
+    }
+
+    fn sweep_pending_retire_records(&mut self, completed_fence: NmFenceToken) {
+        let mut remaining = VecDeque::with_capacity(self.pending_retire_records.len());
+        while let Some(rec) = self.pending_retire_records.pop_front() {
+            if !rec.fence.is_reached_by(&completed_fence) {
+                remaining.push_back(rec);
+            }
+        }
+        self.pending_retire_records = remaining;
+    }
+
+    /// Handle GPU reset / WindowServer restart: increment `address_space_generation`,
+    /// discard pre-reset leases, and cleanly retire any `PendingDestroy` objects.
+    pub fn on_device_reset(&mut self, new_as_generation: u64) -> Vec<NmResourceToken> {
+        debug_assert!(new_as_generation > self.address_space_generation);
+        self.address_space_generation = new_as_generation;
+        self.pending_retire_records.clear();
+        self.descriptors.reset_on_device_lost();
+
+        let mut freed = Vec::new();
+        let mut to_remove = Vec::new();
+        for (&id, entry) in &mut self.resources {
+            entry.active_leases = 0;
+            entry.last_use_fences.clear();
+            if entry.state == ResourceLifecycleState::PendingDestroy {
+                entry.state = ResourceLifecycleState::Destroyed;
+                to_remove.push(id);
+                freed.push(entry.descriptor.token);
+            }
+        }
+        for id in to_remove {
+            self.resources.remove(&id);
+            self.retired_total += 1;
+        }
+        freed
+    }
+
+    /// Check if two resources alias physically (Rule 1 aliasing) in O(1) with zero heap allocations:
+    /// - Identical token
+    /// - Ancestor/descendant relationship (`View -> Texture -> Heap`)
+    /// - Views sharing the same non-heap backing resource
+    /// - Overlapping `HeapSubRange` anywhere along their ancestor chains
+    pub fn resources_alias(&self, a: NmResourceToken, b: NmResourceToken) -> bool {
+        if a == b {
+            return true;
+        }
+        match (self.alias_domain(a), self.alias_domain(b)) {
+            (AliasDomain::WholeRoot(ra), AliasDomain::WholeRoot(rb)) => ra == rb,
+            (AliasDomain::WholeHeap(ha), AliasDomain::WholeHeap(hb)) => ha == hb,
+            (AliasDomain::WholeHeap(h), AliasDomain::HeapRange(r))
+            | (AliasDomain::HeapRange(r), AliasDomain::WholeHeap(h)) => h == r.heap_token,
+            (
+                AliasDomain::WholeHeap(h),
+                AliasDomain::HeapUnrangedChild { heap_token, .. },
+            )
+            | (
+                AliasDomain::HeapUnrangedChild { heap_token, .. },
+                AliasDomain::WholeHeap(h),
+            ) => h == heap_token,
+            (
+                AliasDomain::HeapUnrangedChild {
+                    heap_token: ha,
+                    subtree_root: sa,
+                },
+                AliasDomain::HeapUnrangedChild {
+                    heap_token: hb,
+                    subtree_root: sb,
+                },
+            ) => ha == hb && sa == sb && (self.is_ancestor_of(a, b) || self.is_ancestor_of(b, a)),
+            (
+                AliasDomain::HeapUnrangedChild { .. },
+                AliasDomain::HeapRange(_),
+            )
+            | (
+                AliasDomain::HeapRange(_),
+                AliasDomain::HeapUnrangedChild { .. },
+            ) => self.is_ancestor_of(a, b) || self.is_ancestor_of(b, a),
+            (AliasDomain::HeapRange(ra), AliasDomain::HeapRange(rb)) => {
+                if ra.overlaps(&rb) {
+                    true
+                } else if ra.size == 0 || rb.size == 0 {
+                    self.is_ancestor_of(a, b) || self.is_ancestor_of(b, a)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    pub fn has_pending_destroy(&self) -> bool {
+        self.resources
+            .values()
+            .any(|res| res.state == ResourceLifecycleState::PendingDestroy)
+    }
+
+    pub fn accounting(&self) -> MemoryAccounting {
+        let mut acc = MemoryAccounting {
+            retired_count: self.retired_total,
+            active_resource_count: self.resources.len(),
+            bindless_slots_live: self.descriptors.live_count(),
+            bindless_slots_pending_retire: self.descriptors.pending_retire_count(),
+            ..MemoryAccounting::default()
+        };
+        for res in self.resources.values() {
+            // Avoid double-counting sub-allocated heap resources in resident bytes.
+            let owns_backing = res.heap_range.is_none() && res.parent_token.is_none();
+            let sz = res.descriptor.gpu_addr.size_bytes;
+            if owns_backing {
+                acc.allocated_bytes += sz;
+                acc.resident_bytes += sz;
+                if res.active_leases > 0 {
+                    acc.inflight_bytes += sz;
+                }
+                if res.state == ResourceLifecycleState::PendingDestroy {
+                    acc.reclaimable_bytes += sz;
+                }
+                if res.descriptor.token.kind == ResourceKind::ExternalIoSurface as u16 {
+                    acc.external_iosurface_count += 1;
+                    acc.external_iosurface_bytes += sz;
+                }
+            }
+        }
+        acc
+    }
+
+    pub fn default_visibility_for(coherency: CoherencyMode, external: bool) -> NmVisibilityContract {
+        let mut flags = 0u32;
+        if coherency == CoherencyMode::HostImportExplicitMaint {
+            flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
+        }
+        if external {
+            flags |= visibility_flags::EXTERNAL_SHARED;
+        }
+        NmVisibilityContract {
+            coherency_mode: coherency as u32,
+            cpu_access_mask: 3,
+            gpu_access_mask: 3,
+            capability_flags: flags,
+        }
+    }
+}

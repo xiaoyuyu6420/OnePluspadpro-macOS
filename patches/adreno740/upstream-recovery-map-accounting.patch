@@ -1,0 +1,35 @@
+From 475e9b750936804255dd5114e902ecad3381c73d Mon Sep 17 00:00:00 2001
+From: Filip Navara <filip.navara@gmail.com>
+Date: Thu, 12 Nov 2026 22:11:40 +0100
+Subject: [PATCH 44/44] fix(client): a failed map on a connection without an
+ address space no longer panics
+
+A connection whose address space recovery took away (or never had one)
+answers a map with kIOReturnNotReady and vm_ null. The map-failure telemetry
+then read vm_->spanCount() and vm_->occupant() through the null pointer and
+panicked (far 0x298, seen on asteroids). The telemetry now records zeros and
+no occupant when vm_ is null.
+---
+ NativeAdrenoUserClient.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/NativeAdrenoUserClient.cpp b/NativeAdrenoUserClient.cpp
+index 44524b8..ad9bf24 100644
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -593,11 +593,13 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
+              * held and the failed request asked for the last time. */
+             unsigned at=0;while(at<5 && native_adreno_map_fail[at][0] && native_adreno_map_fail[at][0]!=(uint32_t)status)++at;
+             native_adreno_map_fail[at][0]=(uint32_t)status;native_adreno_map_fail[at][1]=native_adreno_map_fail[at][1]+1;
+-            native_adreno_map_fail[5][0]=(uint32_t)vm_->spanCount();native_adreno_map_fail[5][1]=(uint32_t)vm_->objectCount();
++            /* A connection whose address space recovery took away (or never had one) answers kIOReturnNotReady with vm_ null;
++             * reading through it here panicked (far 0x298). */
++            native_adreno_map_fail[5][0]=vm_?(uint32_t)vm_->spanCount():0;native_adreno_map_fail[5][1]=vm_?(uint32_t)vm_->objectCount():0;
+             native_adreno_map_fail[6][0]=(uint32_t)(request.iova>>12);native_adreno_map_fail[6][1]=(uint32_t)(request.handle);
+             {
+                 uint64_t met[5]={};
+-                const bool found=vm_->occupant(request.iova,met);
++                const bool found=vm_ && vm_->occupant(request.iova,met);
+                 Entry *asked=find(request.handle);
+                 /* The bytes asked, with bit 63 where the handle itself was already mapped (the other source of this status). */
+                 native_adreno_map_met[0]=request.iova;

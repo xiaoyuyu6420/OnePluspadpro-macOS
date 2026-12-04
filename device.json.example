@@ -1,0 +1,8 @@
+{
+  "device_key": "unixnupad",
+  "label": "OPD2404",
+  "adb_serial": null,
+  "fastboot_serial": null,
+  "reserved_cdc_serial": null,
+  "excluded_serials": []
+}

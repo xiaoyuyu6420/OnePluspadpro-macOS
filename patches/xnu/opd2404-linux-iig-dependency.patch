@@ -1,0 +1,13 @@
+Regenerate the board's DriverKit kernel sources when its Linux IIG adapter changes.
+
+--- a/iokit/DriverKit/Makefile
++++ b/iokit/DriverKit/Makefile
+@@ -57,7 +57,7 @@
+ 
+ ifeq ($(filter 1,$(EXCLAVEKIT) $(EXCLAVECORE)),)
+ $(GENERATED_HEADERS) : \
+-	%.h : %.iig
++	%.h : %.iig $(UNIXNU_PAD_IIG_COMPAT)
+ 	@$(LOG_IIG) "$@"
+ 	$(_v)$(IIG) --def $< --header $@ --impl $(patsubst %.h,%.iig.cpp,$@) --framework-name DriverKit ${OTHER_IIG_FLAGS} -- ${OTHER_IIG_CFLAGS} $(_vstdout)
+ 

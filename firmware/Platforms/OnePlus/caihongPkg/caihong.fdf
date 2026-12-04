@@ -1,0 +1,185 @@
+## @file
+#
+#  Copyright (c) 2018, Linaro Limited. All rights reserved.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+##
+
+################################################################################
+#
+# FD Section
+# The [FD] Section is made up of the definition statements and a
+# description of what goes into  the Flash Device Image.  Each FD section
+# defines one flash "device" image.  A flash device image may be one of
+# the following: Removable media bootable image (like a boot floppy
+# image,) an Option ROM image (that would be "flashed" into an add-in
+# card,) a System "Flash"  image (that would be burned into a system's
+# flash) or an Update ("Capsule") image that will be used to update and
+# existing system flash.
+#
+################################################################################
+
+[FD.SILICIUM_UEFI]
+BaseAddress   = $(FD_BASE)|gArmTokenSpaceGuid.PcdFdBaseAddress # The base address of the FLASH Device.
+Size          = $(FD_SIZE)|gArmTokenSpaceGuid.PcdFdSize        # The size in bytes of the FLASH Device
+ErasePolarity = 1
+
+# This one is tricky, it must be: BlockSize * NumBlocks = Size
+BlockSize     = 0x1000
+NumBlocks     = $(FD_BLOCKS)
+
+################################################################################
+#
+# Following are lists of FD Region layout which correspond to the locations of different
+# images within the flash device.
+#
+# Regions must be defined in ascending order and may not overlap.
+#
+# A Layout Region start with a eight digit hex offset (leading "0x" required) followed by
+# the pipe "|" character, followed by the size of the region, also in hex with the leading
+# "0x" characters. Like:
+# Offset|Size
+# PcdOffsetCName|PcdSizeCName
+# RegionType <FV, DATA, or FILE>
+#
+################################################################################
+
+0x00000000|$(FD_SIZE)
+gArmTokenSpaceGuid.PcdFvBaseAddress|gArmTokenSpaceGuid.PcdFvSize
+FV = FVMAIN_COMPACT
+
+################################################################################
+#
+# FV Section
+#
+# [FV] section is used to define what components or modules are placed within a flash
+# device file.  This section also defines order the components and modules are positioned
+# within the image.  The [FV] section consists of define statements, set statements and
+# module statements.
+#
+################################################################################
+
+[FV.FvMain]
+FvNameGuid         = 7A4C1E9B-5D32-4E8F-B6A0-91C3F8D25E47
+BlockSize          = 0x1000
+NumBlocks          = 0        # This FV gets compressed so make it just big enough
+FvAlignment        = 8        # FV alignment and FV attributes setting.
+ERASE_POLARITY     = 1
+MEMORY_MAPPED      = TRUE
+STICKY_WRITE       = TRUE
+LOCK_CAP           = TRUE
+LOCK_STATUS        = TRUE
+WRITE_DISABLED_CAP = TRUE
+WRITE_ENABLED_CAP  = TRUE
+WRITE_STATUS       = TRUE
+WRITE_LOCK_CAP     = TRUE
+WRITE_LOCK_STATUS  = TRUE
+READ_DISABLED_CAP  = TRUE
+READ_ENABLED_CAP   = TRUE
+READ_STATUS        = TRUE
+READ_LOCK_CAP      = TRUE
+READ_LOCK_STATUS   = TRUE
+
+!if $(PAD_RAMDISK_ONLY) == 1
+  APRIORI DXE {
+    !include Include/RamDiskDXE.inc
+    INF caihongPkg/Drivers/PadInitrdDxe/PadInitrdDxe.inf
+    INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
+  }
+  !include Include/RamDiskDXE.inc
+  INF caihongPkg/Drivers/PadInitrdDxe/PadInitrdDxe.inf
+!else
+  !include Include/APRIORI.inc
+  !include Include/DXE.inc
+  !include Include/RAW.inc
+!endif
+
+!if $(PAD_LATE_NATIVE_DISPLAY) == 1
+  FILE FREEFORM = 5776232E-082D-4B75-9A0E-FE1D13F7A5D9 {
+    SECTION RAW = Binaries/caihong/QcomPkg/Drivers/PmicDxe/PmicDxeLa-section-00.efi
+  }
+  FILE FREEFORM = 4138022F-06C7-4F79-9C94-7E33B511A4E7 {
+    SECTION RAW = Binaries/caihong/QcomPkg/Drivers/DisplayDxe/DisplayDxe-section-00.efi
+  }
+!endif
+
+  # The RAM disk variant maps the captured bank before DXE.
+!if $(PAD_RAMDISK_ONLY) == 0 && $(PAD_UFS_BOOT) == 0
+  INF SiliciumPkg/Drivers/RamManagerDxe/RamManagerDxe.inf
+!endif
+
+  # SmBios
+  INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
+  INF SiliciumPkg/Drivers/SmBiosTableDxe/SmBiosTableDxe.inf
+
+  # ACPI
+  #INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
+  #INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf
+  #INF RuleOverride = ACPITABLE caihong/AcpiTables.inf
+
+  # UniXNU boot manager and the Darwin loader
+!if $(PAD_UFS_BOOT) == 0
+  INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
+!endif
+  INF UniXNUPkg/Application/UniXNU/UniXNU.inf
+  INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+  INF UniXNUPkg/Driver/AdvancedLogDxe/AdvancedLogDxe.inf
+!if $(PAD_PROBE_RESET) == 1 && $(PAD_RAMDISK_ONLY) == 0
+  INF caihongPkg/Drivers/PadProbeResetDxe/PadProbeResetDxe.inf
+!endif
+!if $(PAD_PROBE_USB_LOG) == 1
+  INF caihongPkg/Drivers/PadUsbLogDxe/PadUsbLogDxe.inf
+!endif
+  INF DarwinBootPkg/Driver/DarwinBoot.inf
+
+  # The payload travels in the boot image ramdisk through UniXNURamDiskDxe.
+  #FILE FREEFORM = 6E2A1C55-4B7D-4E1A-9C3F-2D5B8A7E4C91 {
+  #  SECTION RAW = caihongPkg/Payload/payload.img
+  #}
+
+  # IORT DT
+!if $(PAD_RAMDISK_ONLY) == 0
+  INF QcomPkg/Drivers/IortDtDxe/IortDtDxe.inf
+!endif
+
+  # Device Tree
+  #INF EmbeddedPkg/Drivers/DtPlatformDxe/DtPlatformDxe.inf
+  #FILE FREEFORM = 25462CDA-221F-47DF-AC1D-259CFAA4E326 {
+  #  SECTION RAW = caihongPkg/FdtBlob/lanai-oneplus-caihong.dtb
+  #  SECTION UI = "DeviceTreeBlob"
+  #}
+
+!if $(PAD_RAMDISK_ONLY) == 1
+  !include SiliciumPkg/Extra.fdf.inc
+!else
+  !include QcomPkg/Extra.fdf.inc
+!endif
+
+[FV.FVMAIN_COMPACT]
+FvAlignment        = 8
+ERASE_POLARITY     = 1
+MEMORY_MAPPED      = TRUE
+STICKY_WRITE       = TRUE
+LOCK_CAP           = TRUE
+LOCK_STATUS        = TRUE
+WRITE_DISABLED_CAP = TRUE
+WRITE_ENABLED_CAP  = TRUE
+WRITE_STATUS       = TRUE
+WRITE_LOCK_CAP     = TRUE
+WRITE_LOCK_STATUS  = TRUE
+READ_DISABLED_CAP  = TRUE
+READ_ENABLED_CAP   = TRUE
+READ_STATUS        = TRUE
+READ_LOCK_CAP      = TRUE
+READ_LOCK_STATUS   = TRUE
+
+  INF SiliciumPkg/Sec/Sec.inf
+
+  FILE FV_IMAGE = 9E21FD93-9C72-4c15-8C4B-E77F1DB2D792 {
+    SECTION GUIDED EE4E5898-3914-4259-9D6E-DC7BD79403CF PROCESSING_REQUIRED = TRUE {
+      SECTION FV_IMAGE = FVMAIN
+    }
+  }
+
+  !include SiliciumPkg/Common.fdf.inc

@@ -1,0 +1,20 @@
+Initialize the restricted XNU text policy for the OPD2404 DarwinBoot handoff.
+The firmware can omit the iBoot CTRR property. Keep DTrace probes restricted
+when the property is unavailable.
+
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -3686,7 +3686,13 @@ ml_unsafe_kernel_text_init(void)
+ 	    size == sizeof(int)) {
+ 		_unsafe_kernel_text_initialized = true;
+ 		_unsafe_kernel_text = (0 == *(const int *)value);
+ 	}
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++	else {
++		/* DarwinBoot can omit the iBoot property. Keep the restricted default. */
++		_unsafe_kernel_text_initialized = true;
++	}
++#endif
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_FIRST, ml_unsafe_kernel_text_init);
+ 

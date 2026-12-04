@@ -1,0 +1,23 @@
+OPD2404 organizes the low usable DDR outside the high 14 GiB physical span.
+Place the bounded low-bank aperture below the XNU image on 32 MiB boundaries.
+The native 16 KiB configuration cannot spare an entire 64 GiB L1 entry there.
+DarwinBoot's exclusion map and the per-page probe still control adoption.
+
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2260,9 +2260,14 @@
+ 		 * The aperture's addresses for the memory outside the span: below the static region, 4 GiB and the
+ 		 * span's own length (to a whole L1 entry) under it, far above the low globals' alias at the bottom.
+ 		 */
+-		const vm_map_address_t under = (gVirtBase & ~((vm_map_address_t)ARM_TT_L1_OFFMASK)) - ((vm_map_address_t)4 << 30);
+ 		const vm_map_size_t length = arm_vm_outside_end - arm_vm_outside_base;
+ 
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++		const vm_map_address_t under = (gVirtBase & ~((vm_map_address_t)ARM_TT_TWIG_OFFMASK)) - ((vm_map_address_t)4 << 30);
++		arm_vm_outside_va = under - ROUND_TWIG(length);
++#else
++		const vm_map_address_t under = (gVirtBase & ~((vm_map_address_t)ARM_TT_L1_OFFMASK)) - ((vm_map_address_t)4 << 30);
+ 		arm_vm_outside_va = under - ROUND_L1(length);
++#endif
+ 		arm_vm_outside_va_end = arm_vm_outside_va + length;
+ 		if (arm_vm_outside_va < VM_MIN_KERNEL_AND_KEXT_ADDRESS + ((vm_map_address_t)4 << 30) || arm_vm_outside_va >= under) {

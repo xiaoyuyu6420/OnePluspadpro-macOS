@@ -1,0 +1,126 @@
+OPD2404: place the high DDR aperture in the reserved lower kernel VA.
+Keep the original native-16K PTOV translations, W^X, slide and physical exclusions.
+
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2273,6 +2273,24 @@
+ 			panic("%s: no addresses below the static region for the memory outside the span", __func__);
+ 		}
+ 	}
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	/*
++	 * This 16 KiB board has a 14 GiB high DDR bank and a separate aperture
++	 * for its low banks. Place the main aperture below both the low globals
++	 * and the low-bank aperture, inside pmap_virtual_region's reservation.
++	 * Keep the normal random slide, PTOV alignment and exclusion handling.
++	 */
++	const vm_map_address_t ceiling = arm_vm_outside_end ?
++	    MIN(LOW_GLOBAL_BASE_ADDRESS, arm_vm_outside_va) : LOW_GLOBAL_BASE_ADDRESS;
++	const vm_map_size_t padding = PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE;
++	const vm_map_size_t window = ROUND_TWIG(real_phys_size + padding + ARM64_PHYSMAP_SLIDE_RANGE);
++	if (ceiling <= VM_MIN_KERNEL_ADDRESS || window > ceiling - VM_MIN_KERNEL_ADDRESS) {
++		panic("OPD2404: insufficient reserved VA for the DDR aperture");
++	}
++	physmap_base = ceiling - window + physmap_slide;
++	physmap_end = physmap_base + real_phys_size + padding;
++	static_memory_end = phystokv(args->topOfKernelData);
++#endif
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 
+@@ -2359,7 +2377,7 @@
+ 	 */
+ 	init_ptpages(cpu_tte, gVirtBase, dynamic_memory_begin, TRUE, ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
+ 
+-#if defined(ARM_LARGE_MEMORY)
++#if defined(ARM_LARGE_MEMORY) || (defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS)
+ 	/*
+ 	 * Initialize l1 page table pages :
+ 	 *   on large memory systems the physical aperture exists separately below
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2750,7 +2750,15 @@
+ 		ret = TRUE;
+ 	}
+ 
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	/* kmem_init enumerates contiguous indices. If region 0 already covers
++	 * the low globals, publish the permanent lower VA reservation at 2. */
++	const unsigned int lower_index =
++	    (gVirtBase & low_global_vr_mask) == LOW_GLOBAL_BASE_ADDRESS ? 2 : 3;
++	if (region_select == lower_index) {
++#else
+ 	if (region_select == 3) {
++#endif
+ 		/* In this config, we allow the bootstrap mappings to occupy the same
+ 		 * page table pages as the heap.
+ 		 */
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2048,6 +2048,20 @@
+ 	return ml_static_in_image_tail(vaddr, size) || arm_vm_static_segment_releasable(vaddr, size);
+ }
+ 
++static bool
++ml_static_accepts_range(vm_offset_t vaddr, vm_size_t size)
++{
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	extern vm_map_address_t physmap_end;
++	/* The static image is above the relocated aperture. Only its explicitly
++	 * releasable ranges may be handled through their original address. */
++	return (vaddr >= physmap_base && vaddr < physmap_end && size <= physmap_end - vaddr) ||
++	       ml_static_takes_static_address(vaddr, size);
++#else
++	return vaddr >= physmap_base || ml_static_takes_static_address(vaddr, size);
++#endif
++}
++
+ kern_return_t
+ ml_static_protect(
+ 	vm_offset_t vaddr, /* kernel virtual address */
+@@ -2076,8 +2090,8 @@
+ 	ppnum_t       ppn;
+ 	kern_return_t result = KERN_SUCCESS;
+ 
+-	if (vaddr < physmap_base && !ml_static_takes_static_address(vaddr, size)) {
+-		panic("ml_static_protect(): %p < %p", (void *) vaddr, (void *) physmap_base);
++	if (!ml_static_accepts_range(vaddr, size)) {
++		panic("ml_static_protect(): invalid static range %p size 0x%lx", (void *)vaddr, (unsigned long)size);
+ 		return KERN_FAILURE;
+ 	}
+ 
+@@ -2271,7 +2285,7 @@
+ ml_static_mfree_prepare(vm_offset_t vaddr, vm_size_t size)
+ {
+ 	if ((vaddr & PAGE_MASK) != 0 || size < PAGE_SIZE ||
+-	    (vaddr < physmap_base && !ml_static_takes_static_address(vaddr, size))) {
++	    (!ml_static_accepts_range(vaddr, size))) {
+ 		return false;
+ 	}
+ 	return ml_static_protect(vaddr, trunc_page(size), VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS;
+@@ -2382,7 +2396,7 @@
+ 
+ 
+ 	/* It is acceptable (if bad) to fail to free. */
+-	if (vaddr < physmap_base && !ml_static_takes_static_address(vaddr, size)) {
++	if (!ml_static_accepts_range(vaddr, size)) {
+ 		os_atomic_inc(&ml_static_mfree_dropped_calls, relaxed);
+ 		os_atomic_add(&ml_static_mfree_dropped_bytes, (uint64_t)size, relaxed);
+ 		return;
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -466,6 +466,14 @@
+ 	return mach_vm_range_size(kmem_range(range_id));
+ }
+ 
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++vm_map_size_t opd2404_shared_va_size(void);
++vm_map_size_t
++opd2404_shared_va_size(void)
++{
++	return kmem_range_id_size(KMEM_RANGE_ID_DATA_SHARED);
++}
++#endif
+ 
+ vm_guard_object_slab_t
+ kmem_slab(vm_map_kernel_flags_t vmk_flags)

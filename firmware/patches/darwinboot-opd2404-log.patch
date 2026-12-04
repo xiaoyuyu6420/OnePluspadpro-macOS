@@ -1,0 +1,80 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -827,10 +827,15 @@
+   UINT64                          OutsideBytes;
+   DARWIN_LOADER_INPUT             Inputs[DARWIN_INPUT_COUNT];
+ 
++  CONST CHAR8 *Stage = "kernel file";
++
+   (VOID)This;
++  DEBUG ((DEBUG_WARN, "DARWINBOOT: boot request at EL%u\n", (UINT32)(DarwinCurrentEl () >> 2)));
+   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
+   if ((Request->KextCount != 0) || (Request->DeviceTree != NULL) || (Request->DeviceTreeSize != 0) ||
+       (DarwinCurrentEl () != 4)) {
++    DEBUG ((DEBUG_WARN, "DARWINBOOT: unsupported request kexts=%lu fdt=%p size=%lu EL%u\n",
++            (UINT64)Request->KextCount, Request->DeviceTree, (UINT64)Request->DeviceTreeSize, (UINT32)(DarwinCurrentEl () >> 2)));
+     Print (L"DARWINBOOT: unsupported inputs or exception level; firmware retained\n");
+     return EFI_UNSUPPORTED;
+   }
+@@ -870,8 +875,10 @@
+   if (EFI_ERROR (Status)) { return Status; }
+   Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
+   if (EFI_ERROR (Status)) { goto Fail; }
++  Stage = "kernel parse";
+   Status = ParseKernel (Image, ImageSize, &Kernel);
+   if (EFI_ERROR (Status)) { goto Fail; }
++  Stage = "ADT input";
+   Length = StrSize (Request->KernelPath);
+   TreePath = AllocatePool (Length + 11 * sizeof (CHAR16));
+   if (TreePath == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Fail; }
+@@ -891,6 +898,7 @@
+   InputsOffset = MAX_UINTN;
+   OutsideOffset = MAX_UINTN;
+   OutsideCapacity = 0;
++  Stage = "ADT validation";
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
+   if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+@@ -904,6 +912,7 @@
+     goto Fail;
+   }
+   CopyMem (TreePath, Request->KernelPath, Length);
++  Stage = "trust cache";
+   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".trustcache");
+   Status = ReadFile (Root, TreePath, SIZE_16MB, &TrustCaches, &TrustCacheSize);
+   if (EFI_ERROR (Status) && (Status != EFI_NOT_FOUND)) { goto Fail; }
+@@ -922,6 +931,7 @@
+   // mounts. Only its header is checked here; the kernel validates every entry.
+   //
+   CopyMem (TreePath, Request->KernelPath, Length);
++  Stage = "runtime addon";
+   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".gpuaddon");
+   Status = ReadFile (Root, TreePath, SIZE_64MB, &Addon, &AddonSize);
+   if (EFI_ERROR (Status) && (Status != EFI_NOT_FOUND)) { goto Fail; }
+@@ -938,6 +948,7 @@
+   // Root hash tables live outside the kernel's coalesced constant segments.
+   // The kernel authenticates each envelope against its compiled owner anchor.
+   CopyMem (TreePath, Request->KernelPath, Length);
++  Stage = "root policy";
+   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".vroot");
+   Status = ReadFile (Root, TreePath, SIZE_128MB, &Policies, &PolicySize);
+   if (EFI_ERROR (Status) && (Status != EFI_NOT_FOUND)) { goto Fail; }
+@@ -954,8 +965,10 @@
+     Status = EFI_COMPROMISED_DATA;
+     goto Fail;
+   }
++  Stage = "GOP handoff";
+   Status = ReadBootVideo (Video);
+   if (EFI_ERROR (Status)) { goto Fail; }
++  Stage = "memory allocation and handoff";
+   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
+   if (ExcludedOffset == MAX_UINTN) {
+     Status = AllocateWindow (&Kernel, WindowSize, &Address);
+@@ -1146,6 +1159,7 @@
+   CpuDeadLoop ();
+   return EFI_ABORTED;
+ Fail:
++  DEBUG ((DEBUG_WARN, "DARWINBOOT: %a refused with %r\n", Stage, Status));
+   if (Root != NULL) { Root->Close (Root); }
+   if (Image != NULL) { FreePool (Image); }
+   if (Tree != NULL) { FreePool (Tree); }

@@ -1,0 +1,18 @@
+Record failed file calls made by the original tzinit before launchd can panic.
+Keep the normal syscall return path and all filesystem behavior intact.
+
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -180,6 +180,12 @@ unix_syscall(
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	if (__improbable(error > 0 && proc->p_comm[0] == 't' && !strcmp(proc->p_comm, "tzinit"))) {
++		extern void opd2404_note_tzinit_file_error(unsigned, int, const uint64_t *, int);
++		opd2404_note_tzinit_file_error(code, pid, &uthread->uu_arg[0], error);
++	}
++#endif
+ 
+ #if CONFIG_MACF
+ skip_syscall:

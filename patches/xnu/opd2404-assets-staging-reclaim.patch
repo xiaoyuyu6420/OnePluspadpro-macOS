@@ -1,0 +1,221 @@
+Reclaim orphaned com_apple_MobileAsset_UAF_*.auto.* staging directories on OPD2404.
+
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -11067,6 +11067,15 @@
+ 	return rmdirat_internal(vfs_context_current(), AT_FDCWD,
+ 	           CAST_USER_ADDR_T(uap->path), UIO_USERSPACE, 0);
+ }
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++int opd2404_rmdir_kernel(const char *path);
++int
++opd2404_rmdir_kernel(const char *path)
++{
++	return rmdirat_internal(vfs_context_kernel(), AT_FDCWD,
++	           CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++#endif
+ 
+ /* Get direntry length padded to 8 byte alignment */
+ #define DIRENT64_LEN(namlen) \
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9563,6 +9563,188 @@
+ 	printf("owner Data: GPU shader cache %s shown at %s: step %d, %d\n", cache, point, step, error);
+ }
+ 
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++extern int unlink1(vfs_context_t ctx, vnode_t start_dvp, user_addr_t path_arg, enum uio_seg segflg, int unlink_flags);
++extern int opd2404_rmdir_kernel(const char *path);
++
++static void
++opd2404_clear_restricted_flags(vnode_t vp, vfs_context_t ctx)
++{
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_flags);
++	if (vnode_getattr(vp, &va, ctx) != 0) {
++		return;
++	}
++	const uint32_t mask = SF_RESTRICTED | SF_IMMUTABLE | UF_IMMUTABLE;
++	if (va.va_flags & mask) {
++		uint32_t nflags = va.va_flags & ~mask;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_flags, nflags);
++		(void)vnode_setattr(vp, &va, ctx);
++	}
++}
++
++static void
++opd2404_remove_staging_tree(const char *path, int depth, vfs_context_t ctx,
++    int *dirs_removed, int *files_removed, int *errs)
++{
++	if (depth > 8) {
++		return;
++	}
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
++		return;
++	}
++	opd2404_clear_restricted_flags(vp, ctx);
++	const enum vtype vt = vnode_vtype(vp);
++	if (vt != VDIR) {
++		vnode_put(vp);
++		if (unlink1(ctx, NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0) == 0) {
++			(*files_removed)++;
++		} else {
++			(*errs)++;
++		}
++		return;
++	}
++	char *dirbuf = kalloc_data(4096, Z_WAITOK);
++	char *names = kalloc_data(16 * 256, Z_WAITOK);
++	char *child = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	if (!dirbuf || !names || !child) {
++		vnode_put(vp);
++		if (dirbuf) kfree_data(dirbuf, 4096);
++		if (names) kfree_data(names, 16 * 256);
++		if (child) kfree_data(child, MAXPATHLEN);
++		return;
++	}
++	for (int pass = 0; pass < 64; ++pass) {
++		unsigned found = 0;
++		uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++		int eof = 0;
++		while (uio && !eof && found < 16) {
++			uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++			uio_addiov(uio, CAST_USER_ADDR_T(dirbuf), 4096);
++			int entries = 0;
++			if (VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx) != 0) {
++				break;
++			}
++			const size_t used = 4096 - (size_t)uio_resid(uio);
++			if (!used) {
++				break;
++			}
++			for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used && found < 16;) {
++				const struct dirent *de = (const struct dirent *)(dirbuf + at);
++				if (!de->d_reclen) {
++					break;
++				}
++				if (de->d_namlen > 0 && de->d_namlen < 256 &&
++				    !(de->d_namlen == 1 && de->d_name[0] == '.') &&
++				    !(de->d_namlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
++					memcpy(names + found * 256, de->d_name, de->d_namlen);
++					names[found * 256 + de->d_namlen] = 0;
++					found++;
++				}
++				at += de->d_reclen;
++			}
++		}
++		if (uio) uio_free(uio);
++		if (found == 0) {
++			break;
++		}
++		int before_removed = *dirs_removed + *files_removed;
++		for (unsigned i = 0; i < found; ++i) {
++			snprintf(child, MAXPATHLEN, "%s/%s", path, names + i * 256);
++			opd2404_remove_staging_tree(child, depth + 1, ctx, dirs_removed, files_removed, errs);
++		}
++		if (*dirs_removed + *files_removed == before_removed) {
++			break;
++		}
++	}
++	vnode_put(vp);
++	kfree_data(child, MAXPATHLEN);
++	kfree_data(names, 16 * 256);
++	kfree_data(dirbuf, 4096);
++	if (opd2404_rmdir_kernel(path) == 0) {
++		(*dirs_removed)++;
++	} else {
++		(*errs)++;
++	}
++}
++
++static void
++opd2404_reclaim_assets_staging(void)
++{
++	static const char staging[] = "/System/Volumes/Data/System/Library/AssetsV2/staging";
++	static const char prefix[] = "com_apple_MobileAsset_UAF_";
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(staging, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
++		return;
++	}
++	if (vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		return;
++	}
++	char *dirbuf = kalloc_data(4096, Z_WAITOK);
++	char *names = kalloc_data(32 * 256, Z_WAITOK);
++	char *child = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	int dirs_removed = 0, files_removed = 0, errs = 0;
++	if (dirbuf && names && child) {
++		for (int pass = 0; pass < 64; ++pass) {
++			unsigned found = 0;
++			uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++			int eof = 0;
++			while (uio && !eof && found < 32) {
++				uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++				uio_addiov(uio, CAST_USER_ADDR_T(dirbuf), 4096);
++				int entries = 0;
++				if (VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx) != 0) {
++					break;
++				}
++				const size_t used = 4096 - (size_t)uio_resid(uio);
++				if (!used) {
++					break;
++				}
++				for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used && found < 32;) {
++					const struct dirent *de = (const struct dirent *)(dirbuf + at);
++					if (!de->d_reclen) {
++						break;
++					}
++					if (de->d_namlen > sizeof(prefix) - 1 && de->d_namlen < 256 &&
++					    strncmp(de->d_name, prefix, sizeof(prefix) - 1) == 0 &&
++					    strnstr(de->d_name, ".auto.", de->d_namlen) != NULL) {
++						memcpy(names + found * 256, de->d_name, de->d_namlen);
++						names[found * 256 + de->d_namlen] = 0;
++						found++;
++					}
++					at += de->d_reclen;
++				}
++			}
++			if (uio) uio_free(uio);
++			if (found == 0) {
++				break;
++			}
++			int before_removed = dirs_removed + files_removed;
++			for (unsigned i = 0; i < found; ++i) {
++				snprintf(child, MAXPATHLEN, "%s/%s", staging, names + i * 256);
++				opd2404_remove_staging_tree(child, 0, ctx, &dirs_removed, &files_removed, &errs);
++			}
++			if (dirs_removed + files_removed == before_removed) {
++				break;
++			}
++		}
++	}
++	vnode_put(vp);
++	if (child) kfree_data(child, MAXPATHLEN);
++	if (names) kfree_data(names, 32 * 256);
++	if (dirbuf) kfree_data(dirbuf, 4096);
++	if (dirs_removed || files_removed || errs) {
++		printf("owner Data: AssetsV2 staging reclaim: %d dirs, %d files, %d errors\n",
++		    dirs_removed, files_removed, errs);
++	}
++}
++#endif /* XNU_PAD_DIRECT_UFS */
++
+ /* gpu-bundle-system=1: 1 both mounts made, 0 not asked, 0x1000 + errno the cover failed, else the errno of the union. */
+ volatile int native_gpu_bundle_system_view = 0;
+ static void
+@@ -9607,6 +9789,9 @@
+ 	if (native_gpu_addon_stage == 5) {
+ 		native_owner_macos_gpu_shader_cache(p, scratch, native_gpu_bundle_system_view == 1);
+ 	}
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	opd2404_reclaim_assets_staging();
++#endif
+ 	printf("owner Data: GPU addon %d files, %d written, %d same, %d failed (%d); GPUBundles stage %d, status %d, protected %d (%d)\n",
+ 	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
+ 	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_bundle_protected, native_gpu_bundle_protect_error);

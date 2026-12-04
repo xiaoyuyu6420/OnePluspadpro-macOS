@@ -1,0 +1,52 @@
+Fix bindfs MAC mount label propagation and kext MNT_UNION visibility on OPD2404.
+
+On OPD2404, /System/Volumes/Data is marked protected by Sandbox.kext's
+_hook_mount_notify_mount (setting flag 0x20000000 on Data's sandbox mount
+label, which _hook_mount_label_associate then converts to rootless_protect=1).
+Because Sandbox.kext's _hook_mount_label_associate ignores its third label
+argument and always writes into vfs_mntlabel(mp), bindfs_mount's upstream
+MAC_PERFORM(mount_label_associate, cred, lower_mp, vfs_mntlabel(mp)) never
+marks the bindfs mount itself protected even when mirroring /System/Volumes/Data.
+Propagate rootless protection for boot-time read-only bindfs mirrors of root or
+/System/Volumes/Data by temporarily setting MNT_ROOTFS on mp only during
+mount_label_associate (which causes Sandbox.kext to set rootless_protect=1 on
+mp's own mount label, identical to /System/Volumes/Data), and hide MNT_UNION
+from kexts on read-only bindfs mounts in vfs_flags().
+
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -282,6 +282,21 @@
+ 	/* Associate the mac label information from the mirrored filesystem with the
+ 	 * mirror */
+ 	MAC_PERFORM(mount_label_associate, cred, vnode_mount(lowerrootvp), vfs_mntlabel(mp));
++#if CONFIG_MACF
++	{
++		mount_t lower_mp = vnode_mount(lowerrootvp);
++		if (native_bindfs_boot_mount && lower_mp != NULL && vfs_mntlabel(mp) != NULL &&
++		    ((lower_mp->mnt_flag & MNT_ROOTFS) ||
++		     strcmp(lower_mp->mnt_vfsstat.f_mntonname, "/System/Volumes/Data") == 0)) {
++			uint32_t saved_flag = mp->mnt_flag;
++			mp->mnt_flag |= MNT_ROOTFS;
++			MAC_PERFORM(mount_label_associate, cred, mp, vfs_mntlabel(mp));
++			mp->mnt_flag = saved_flag;
++			printf("bindfs: propagated rootless mount label from %s to %s\n",
++			    lower_mp->mnt_vfsstat.f_mntonname, sp->f_mntonname);
++		}
++	}
++#endif
+ 
+ 	BINDFSDEBUG("lower %s, alias at %s\n", sp->f_mntfromname, sp->f_mntonname);
+ 	return 0;
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -486,6 +486,10 @@
+ 	    (covered->v_mount->mnt_flag & MNT_ROOTFS)) {
+ 		flags &= ~(uint64_t)MNT_UNION;
+ 	}
++	if ((flags & MNT_UNION) && (flags & MNT_RDONLY) &&
++	    strcmp(mp->mnt_vfsstat.f_fstypename, "bindfs") == 0) {
++		flags &= ~(uint64_t)MNT_UNION;
++	}
+ 	return flags;
+ }
+ 

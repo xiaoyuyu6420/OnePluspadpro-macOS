@@ -1,0 +1,32 @@
+Skip passive IOPM work-queue quiesce wait during OPD2404 shutdown/restart.
+
+On OPD2404, opd2404-workloop-active-eventsource.patch keeps IOPMRequestQueue
+and IOPMWorkQueue on passiveEventChain to avoid altering early-boot IOPM
+scheduling under arm64e type-discriminated member function pointers. Because
+gIOPMWorkLoop never drains gIOPMRequestQueue, submitting
+kIOPMRequestTypeQuiescePowerTree from IOPMrootDomain::handlePlatformHaltRestart()
+blocks indefinitely until the 30-second IOShutdownNotificationsTimedOut timer
+panics ("Restart timed out in phase 'Quiescing PM'").
+
+When gIOPMWorkQueue has never run checkForWork() and has zero busy requests,
+return kIOReturnUnsupported from IOService::quiescePowerTree() so
+handlePlatformHaltRestart() finishes cleanly and reaches PE_halt_restart().
+
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -2579,6 +2579,15 @@ IOService::quiescePowerTree(
+ 		return kIOReturnBadArgument;
+ 	}
+ 
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS && WORK_QUEUE_STATS
++	// On OPD2404, IOPM queues stay on passiveEventChain so gIOPMWorkQueue never
++	// drains kIOPMRequestTypeQuiescePowerTree. If no PM work has ever executed,
++	// skip the quiesce wait so restart/shutdown reaches PE_halt_restart cleanly.
++	if (!gIOPMWorkQueue || (gIOPMWorkQueue->fStatCheckForWork == 0 && gIOPMBusyRequestCount == 0)) {
++		return kIOReturnUnsupported;
++	}
++#endif
++
+ 	OUR_PMLog(kPMLogQuiescePowerTree, 0, 0);
+ 
+ 	// Target the root node instead of root domain. This is to avoid blocking

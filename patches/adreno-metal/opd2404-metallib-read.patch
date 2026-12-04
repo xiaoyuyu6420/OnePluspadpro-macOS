@@ -1,0 +1,47 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4753,10 +4753,42 @@
+ - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {
+  NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;
+  if(!bytes){if(path)reportUnreadableLibrary(path);return nil;}
++ const void *contents=bytes.bytes;
++ size_t length=bytes.length;
++ if(!contents || !length) {
++  // On OPD2404 Foundation returned an NSData with no usable bytes for the original QuartzCore library.
++  // Retry the same file using its vnode size and a read-only mapping.
++  const bool hadContents=contents!=nullptr;
++  const size_t foundationLength=length;
++  struct stat info={};
++  void *mapped=MAP_FAILED;
++  const int fd=open(path.fileSystemRepresentation,O_RDONLY|O_CLOEXEC);
++  int readError=fd<0?errno:0;
++  if(fd>=0) {
++   if(fstat(fd,&info)<0)readError=errno;
++   else if(!S_ISREG(info.st_mode) || info.st_size<=0)readError=EINVAL;
++   else if(static_cast<uint64_t>(info.st_size)>SIZE_MAX)readError=EOVERFLOW;
++   else {
++    length=static_cast<size_t>(info.st_size);
++    mapped=mmap(nullptr,length,PROT_READ,MAP_PRIVATE,fd,0);
++    if(mapped==MAP_FAILED)readError=errno;
++   }
++   close(fd);
++  }
++  if(mapped==MAP_FAILED) {
++   if(error)*error=nbError([NSString stringWithFormat:@"%@: Foundation bytes %d length %zu, filesystem length %lld error %d",
++       path,hadContents,foundationLength,static_cast<long long>(info.st_size),readError]);
++   return nil;
++  }
++  bytes=[[NSData alloc] initWithBytesNoCopy:mapped length:length deallocator:^(void *address,NSUInteger size) {
++   munmap(address,size);
++  }];
++  contents=mapped;
++ }
+  const uint64_t libraryBegan=nowUs();
+- NmbLibrary *handle=nmb_library_new(gDevice,bytes.bytes,bytes.length,false);gTimeLibrary.add(libraryBegan);
++ NmbLibrary *handle=nmb_library_new(gDevice,contents,length,false);gTimeLibrary.add(libraryBegan);
+  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+- NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bytes;libraryAirBytes(library,bytes.bytes,bytes.length);
++ NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bytes;libraryAirBytes(library,contents,length);
+  if(error)*error=nil;return (id<MTLLibrary>)library;
+ }
+ - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {

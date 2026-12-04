@@ -1,0 +1,13 @@
+Register the authenticated source storage path after the IOKit/VFS bootstrap.
+The initial entry configuration does not compile this call.
+
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -796,2 +796,7 @@
+ 	vfsinit();
++#if defined(XNU_SOURCE_STORAGE) && XNU_SOURCE_STORAGE
++	/* The board archive authenticates policies before registering UFS/Data. */
++	extern void native_source_storage_start(void);
++	native_source_storage_start();
++#endif
+ #if DEVELOPMENT || DEBUG

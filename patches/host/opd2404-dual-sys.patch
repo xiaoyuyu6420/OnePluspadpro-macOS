@@ -1,0 +1,61 @@
+diff --git a/scripts/dual_sys/f2fs-shrink.c b/scripts/dual_sys/f2fs-shrink.c
+index 317bf60..b156080 100644
+--- a/scripts/dual_sys/f2fs-shrink.c
++++ b/scripts/dual_sys/f2fs-shrink.c
+@@ -76,8 +76,18 @@ static uint64_t super_blocks(int fd)
+         fail("cannot read both F2FS superblocks");
+     const unsigned char *s = copies[0] + 1024;
+     const unsigned char *t = copies[1] + 1024;
++    int same = !memcmp(s, t, 3072);
++#ifdef F2FS_ALLOW_FSCK_VERSION_TIMESTAMP
++    /* Older fsck.f2fs can refresh just the selected copy's check timestamp,
++     * the last four bytes of version[256]. Keep all other bytes identical.
++     * The board uses this exception only on a filesystem without SB checksums. */
++    const size_t timestamp = 1920;
++    const size_t timestamp_end = timestamp + sizeof(uint32_t);
++    if (!same && !(le32(s + 2180) & 0x0800))
++        same = !memcmp(s, t, timestamp) && !memcmp(s + timestamp_end, t + timestamp_end, 3072 - timestamp_end);
++#endif
+     /* shortcut: single-device, one segment per section; review other layouts before extending. */
+-    if (memcmp(s, t, 3072) || le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||
++    if (!same || le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||
+         le32(s + 20) != 9 || le32(s + 24) != 1 ||
+         le32(s + 8) + le32(s + 12) != 12 ||
+         le32(s + 8) < 9 || le32(s + 8) > 12)
+diff --git a/scripts/dual_sys/partition.py b/scripts/dual_sys/partition.py
+index 2f056e7..ac243d5 100644
+--- a/scripts/dual_sys/partition.py
++++ b/scripts/dual_sys/partition.py
+@@ -55,9 +55,9 @@ def block_path(value):
+     return value
+ 
+ 
+-def identity(adb):
++def identity(adb, recovery_version=None):
+     require(adb.shell('id -u') == '0', 'ADB must already run as root in recovery')
+-    twrp = adb.shell('getprop ro.twrp.version')
++    twrp = recovery_version(adb) if recovery_version else adb.shell('getprop ro.twrp.version')
+     require(twrp and adb.shell('getprop sys.boot_completed') != '1', 'boot a compatible TWRP recovery first')
+     serial = adb.shell('getprop ro.serialno') or adb.shell('getprop ro.boot.serialno')
+     require(serial, 'recovery did not report a hardware serial')
+@@ -101,7 +101,7 @@ def show(info, gpt):
+         print(f"{e['index']:5}  {e['name']:24} {e['start']:13} {e['end']:14} {gib:10.3f}")
+ 
+ 
+-def prepare(adb, args, info, gpt):
++def prepare(adb, args, info, gpt, recovery_script=None):
+     require(args.helper and args.output and args.size_gib, 'plan/apply requires --helper, --output and --size-gib')
+     helper = Path(args.helper).resolve()
+     require(helper.is_file(), 'compiled f2fs-shrink helper not found')
+@@ -142,7 +142,10 @@ def prepare(adb, args, info, gpt):
+                        ('gpt-primary.after', primary), ('gpt-backup.after', backup)):
+         (output / name).write_bytes(data)
+     shutil.copyfile(helper, output / 'f2fs-shrink')
+-    shutil.copyfile(HERE / 'twrp.sh', output / 'twrp.sh')
++    if recovery_script is None:
++        shutil.copyfile(HERE / 'twrp.sh', output / 'twrp.sh')
++    else:
++        (output / 'twrp.sh').write_text(recovery_script, encoding='utf-8', newline='\n')
+     (output / 'plan.env').write_text(''.join(f'{k}={shlex.quote(str(v))}\n' for k, v in variables.items()),
+                                    encoding='utf-8', newline='\n')
+     plan = dict(identity=info, filesystem=fs, layout=layout, remote=remote,

@@ -1,0 +1,70 @@
+Record the original WindowServer SIGABRT user stack before teardown, and
+retain the bounded CoreAnimation library error that accompanies its abort.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2548,6 +2548,16 @@
+ 	} else if (!strcmp(proc_best_name(p), "watchdogd")) {
+ 		extern void opd2404_note_watchdog_exec(int, uint64_t);
+ 		opd2404_note_watchdog_exec(proc_getpid(p), load_result.mach_header);
++	} else if (!strcmp(proc_best_name(p), "WindowServer")) {
++		extern void opd2404_note_windowserver_exec(int, uint64_t);
++		opd2404_note_windowserver_exec(proc_getpid(p), load_result.mach_header);
++	} else if (!strcmp(proc_best_name(p), "UserAccountUpdater") ||
++	    !strcmp(proc_best_name(p), "UserAccountUpdat")) {
++		unsigned trace = 0;
++		if (PE_parse_boot_argn("opd2404-boot-trace", &trace, sizeof(trace)) && trace == 1) {
++			printf("OPD2404 UserAccountUpdater image: pid=%d base=%#llx\n",
++			    proc_getpid(p), (unsigned long long)load_result.mach_header);
++		}
+ 	}
+ #endif
+ 
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1581,6 +1581,13 @@
+ abort_with_payload(struct proc *cur_proc, struct abort_with_payload_args *args,
+     __unused void *retval)
+ {
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	if (args->reason_namespace == OS_REASON_COREANIMATION && args->reason_code == 3 &&
++	    !strcmp(cur_proc->p_comm, "WindowServer")) {
++		extern void opd2404_trace_windowserver_metal_error(user_addr_t, uint32_t);
++		opd2404_trace_windowserver_metal_error(args->payload, args->payload_size);
++	}
++#endif
+ 	abort_with_payload_internal(cur_proc, args->reason_namespace,
+ 	    args->reason_code, args->payload, args->payload_size,
+ 	    args->reason_string, args->reason_flags, 0);
+@@ -1653,6 +1653,13 @@
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	if (WTERMSIG(rv) == SIGABRT && !strcmp(p->p_comm, "WindowServer")) {
++		extern void opd2404_trace_windowserver_abort(int);
++		opd2404_trace_windowserver_abort(proc_getpid(p));
++	}
++#endif
++
+ #if DEVELOPMENT || DEBUG
+ 	/*
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+@@ -2068,6 +2082,17 @@
+ 	boot_progress_exit(proc_getpid(p),p->p_name,rv,
+ 	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+ 	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	if (!strcmp(p->p_comm, "WindowServer") || !strcmp(p->p_comm, "loginwindow") ||
++	    !strcmp(p->p_comm, "authd") || !strcmp(p->p_comm, "SecurityAgent") ||
++	    !strcmp(p->p_comm, "UserAccountUpdat")) {
++		extern void opd2404_note_desktop_exit(const char *, int, int, unsigned, uint64_t);
++		opd2404_note_desktop_exit(p->p_comm, proc_getpid(p), rv,
++		    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
++		    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
++	}
++#endif
++
+ 
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+ 		proc_handle_critical_exit(p, rv);

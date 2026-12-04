@@ -1,0 +1,27 @@
+Publish the existing Lockdown Mode state with the 64-bit read-only ABI
+used by the selected macOS libsystem_darwin on OPD2404.
+
+--- a/bsd/kern/lockdown_mode.c
++++ b/bsd/kern/lockdown_mode.c
+@@ -100,6 +100,21 @@
+ 	return lockdown_mode_state;
+ }
+ 
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404 && XNU_TARGET_OS_OSX
++/* The selected macOS libsystem_darwin reads an unsigned 64-bit state. */
++static int
++sysctl_lockdown_mode_state_public SYSCTL_HANDLER_ARGS
++{
++	uint64_t state = (uint64_t)get_lockdown_mode_state();
++
++	return SYSCTL_OUT(req, &state, sizeof(state));
++}
++
++SYSCTL_PROC(_security_mac, OID_AUTO, lockdown_mode_state_public,
++    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
++    sysctl_lockdown_mode_state_public, "QU", "Public Lockdown Mode state");
++#endif
++
+ void
+ enable_lockdown_mode(void)
+ {

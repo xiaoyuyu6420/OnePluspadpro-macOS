@@ -1,0 +1,97 @@
+Record the first panic in a pre-opened OPD2404 Boot trace window.
+The debugger has already serialized panic entry and suspended the console.
+
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1435,6 +1435,12 @@
+ static void
+ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned int subcode, void *state)
+ {
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	if (debugger_current_op == DBOP_PANIC) {
++		extern void opd2404_ufs_panic_trace(const char *, va_list *);
++		opd2404_ufs_panic_trace(debugger_panic_str, debugger_panic_args);
++	}
++#endif
+ #if DEVELOPMENT || DEBUG
+ 	INJECT_NESTED_PANIC_IF_REQUESTED(PANIC_TEST_CASE_RECURPANIC_PRELOG);
+ #endif
+
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -2692,7 +2692,14 @@
+ 	upl_t           upl,
+ 	vm_offset_t     *dst_addr)
+ {
+-	return vm_upl_map(kernel_map, upl, dst_addr);
++	kern_return_t kr = vm_upl_map(kernel_map, upl, dst_addr);
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	if (kr != KERN_SUCCESS) {
++		extern void opd2404_record_upl_error(int, uint32_t);
++		opd2404_record_upl_error(kr, upl ? upl_get_size(upl) : 0);
++	}
++#endif
++	return kr;
+ }
+ 
+ /*
+
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -20870,6 +20870,56 @@
+ 
+ 	return KERN_SUCCESS;
+ }
++
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++/* Sample aggregate usage on a failed file-pager mapping, after the UPL has
++ * been unlocked. This helper is called once and does not allocate memory. */
++void opd2404_upl_range_summary(uint64_t output[6]);
++void
++opd2404_upl_range_summary(uint64_t output[6])
++{
++	static uint64_t tag_bytes[256];
++	struct mach_vm_range range = *kmem_range(KMEM_RANGE_ID_DATA_SHARED);
++	vm_map_t map = kernel_map;
++	vm_map_entry_t entry;
++	VM_MAP_LOCK_CTX_DECLARE(ctx);
++	vm_map_offset_t previous = range.min_address;
++	uint64_t available = 0, largest = 0, entries = 0;
++
++	if (vm_map_range_sh_lock(ctx, &map, range.min_address, range.max_address,
++	    VMRL_SH_STREAM | VMRL_SH_NO_DESCEND_TRANSPARENT) != KERN_SUCCESS) {
++		return;
++	}
++	while ((entry = vm_map_range_stream_next(ctx))) {
++		vm_map_offset_t start = MAX(entry->vme_start, range.min_address);
++		vm_map_offset_t end = MIN(entry->vme_end, range.max_address);
++		if (start >= end) {
++			continue;
++		}
++		uint64_t gap = start > previous ? start - previous : 0;
++		available += gap;
++		largest = MAX(largest, gap);
++		previous = end;
++		unsigned tag = VME_ALIAS(entry);
++		if (tag < 256) {
++			tag_bytes[tag] += end - start;
++		}
++		++entries;
++	}
++	vm_map_range_sh_unlock(ctx, &map);
++	uint64_t gap = range.max_address - previous;
++	output[0] = range.max_address - range.min_address;
++	output[1] = available + gap;
++	output[2] = MAX(largest, gap);
++	output[3] = entries;
++	for (unsigned i = 0; i < 256; ++i) {
++		if (tag_bytes[i] > output[5]) {
++			output[4] = i;
++			output[5] = tag_bytes[i];
++		}
++	}
++}
++#endif
+ 
+ void
+ vm_map_sizes(vm_map_t map,

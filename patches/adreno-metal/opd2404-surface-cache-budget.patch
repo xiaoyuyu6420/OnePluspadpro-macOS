@@ -1,0 +1,68 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1171,19 +1171,33 @@
+ // lost the import between frames and each frame imported every surface again (allocate, map, free). As Metal keeps a surface's GPU
+ // mapping for as long as the surface lives, an import stays held while anything else in this process still retains its surface (the
+ // import's own retain is the only one left once the surface is gone), and everything held goes back when the system reports memory
+-// pressure. No count or age limit: held imports whose surface is gone are let go at the next import, at every command buffer's
++// pressure. The board also bounds retained bytes. A dead surface is released at the next import, at every command buffer's
+ // completion and on memory pressure (native_bridge_metal_trim_surface_imports).
+ #include <map>
+ #include <tuple>
+-struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;};
++#include <list>
++using SurfaceKey = std::tuple<uint64_t,uint64_t,uint64_t>;
++using SurfaceOrder = std::list<SurfaceKey>;
++struct HeldImport {NBBuffer *buffer; IOSurfaceRef surface; SurfaceOrder::iterator position;};
++static auto &gImportOrder = *new SurfaceOrder;
++static uint64_t gHeldBytes = 0;
++// Ten OPD2404 full-panel BGRA surfaces per process. This bounds only the
++// additional reuse references. Live textures and pending commands own theirs.
++static constexpr uint64_t kPadSurfaceCacheBytes = 256ull << 20;
+ // Under gSurfaceImportLock. Never destroyed: a completion thread may still trim it while the process exits.
+ static auto &gHeldImports=*new std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>;
++static auto dropHeldImport(decltype(gHeldImports.begin()) it, std::vector<NBBuffer *> &gone) {
++ gone.push_back(it->second.buffer);  // release outside gSurfaceImportLock
++ gHeldBytes -= std::get<2>(it->first);
++ gImportOrder.erase(it->second.position);
++ return gHeldImports.erase(it);
++}
+ static NSUInteger gSurfaceImportsPruned=64;     // the table size at which dead associations are next pruned
+ // Drops (into `gone`, released by the caller outside the lock) every held import whose surface only the import still retains, or every
+ // one when `all`.
+ static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
+  for(auto it=gHeldImports.begin();it!=gHeldImports.end();) {
+-  if(all || CFGetRetainCount(it->second.surface)<=1){gone.push_back(it->second.buffer);it=gHeldImports.erase(it);}
++  if(all || CFGetRetainCount(it->second.surface)<=1){it=dropHeldImport(it,gone);}
+   else ++it;
+  }
+ }
+@@ -1262,7 +1276,18 @@
+ // authentication inside CFGetRetainCount, called from pruneHeldImports at a command buffer's completion).
+ static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer,std::vector<NBBuffer *> &gone) {
+  pruneHeldImports(false,gone);
+- gHeldImports[{identity,address,bytes}]={buffer,buffer.importedSurface};
++ const SurfaceKey key{identity,address,bytes};
++ auto previous=gHeldImports.find(key);
++ if(previous!=gHeldImports.end()) {
++  gImportOrder.splice(gImportOrder.end(),gImportOrder,previous->second.position);
++  return;
++ }
++ if(bytes>kPadSurfaceCacheBytes)return;
++ while(bytes>kPadSurfaceCacheBytes-gHeldBytes && !gImportOrder.empty())
++  dropHeldImport(gHeldImports.find(gImportOrder.front()),gone);
++ auto position=gImportOrder.insert(gImportOrder.end(),key);
++ gHeldImports.emplace(key,HeldImport{buffer,buffer.importedSurface,position});
++ gHeldBytes+=bytes;
+ }
+ static bool rwImportsForced() {
+  static const bool forced=[]{const char *v=getenv("NATIVE_METAL_RW_IMPORTS");return v && !strcmp(v,"1");}();
+@@ -1288,7 +1313,7 @@
+    [gSurfaceImports removeObjectForKey:key];
+    const auto tupleKey=std::make_tuple(value.identity,value.address,value.bytes);
+    auto it=gHeldImports.find(tupleKey);
+-   if(it!=gHeldImports.end()){gone.push_back(it->second.buffer);gHeldImports.erase(it);}
++   if(it!=gHeldImports.end()){dropHeldImport(it,gone);}
+   }
+   gone.push_back(buffer);
+   buffer=nil;

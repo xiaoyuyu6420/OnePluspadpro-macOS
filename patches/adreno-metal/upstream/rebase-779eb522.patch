@@ -1,0 +1,258 @@
+--- a/0063-main-optimizations-on-development-46e7cc96.patch
++++ b/0063-main-optimizations-on-development-46e7cc96.patch
+@@ -99,22 +99,6 @@
+  fn erase_functions(
+      parts: &mut ModuleParts,
+      emap: &[crate::ir::ConstId],
+-diff --git a/crates/metal2vulkan-conformance/src/device.rs b/crates/metal2vulkan-conformance/src/device.rs
+-index a0ed44e5d..c11aa910d 100644
+---- a/crates/metal2vulkan-conformance/src/device.rs
+-+++ b/crates/metal2vulkan-conformance/src/device.rs
+-@@ -260,8 +260,9 @@ fn loader() -> Option<PathBuf> {
+- /// **Neither changes a native answer.** The device's native arithmetic and value answers are the
+- /// contract under both (AGENTS.md, rule 1): no switch emulates Metal's bits where the device has a
+- /// native form, so the notes that state the device's own answer fire alike under either policy
+--/// ([`crate::replay::NATIVE_NOTES`]). The one arithmetic switch, `half_chains`, acts only on a
+--/// device without `shaderFloat16`, which has no native `half` to answer with.
+-+/// ([`crate::replay::NATIVE_NOTES`]). The one arithmetic switch, `half_chains`, acts on a device
+-+/// without `shaderFloat16`, which has no native `half` to answer with, and on one whose 16-bit
+-+/// floats keep no denormals, where it chooses between two statements of the device's own `half`.
+- #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+- pub enum Policy {
+-     /// `DevicePolicy::exact_answers()`: the accurate form of each of the runtime's
+ diff --git a/crates/metal2vulkan-runtime/src/batch_order.rs b/crates/metal2vulkan-runtime/src/batch_order.rs
+ index 0ffd75507..87ad69339 100644
+ --- a/crates/metal2vulkan-runtime/src/batch_order.rs
+@@ -1892,10 +1876,9 @@
+          bound.follow(cb);
+          let mut recorded = 0;
+ diff --git a/crates/metal2vulkan-runtime/src/scheduler/mod.rs b/crates/metal2vulkan-runtime/src/scheduler/mod.rs
+-index fa0f78762..41548db53 100644
+ --- a/crates/metal2vulkan-runtime/src/scheduler/mod.rs
+ +++ b/crates/metal2vulkan-runtime/src/scheduler/mod.rs
+-@@ -665,6 +665,9 @@ impl SchedulerShared {
++@@ -683,6 +683,9 @@
+      /// lock of its sleep; one that sleeps later reads what the waker wrote first), counted as
+      /// `woken`; else the notify, a system call, is spared.
+      fn woken(&self, woken: Woken, asleep: Asleep) {
+@@ -1905,16 +1888,16 @@
+          match asleep {
+              // The thread alone waits on it.
+              Asleep::OnCondvar => {
+-@@ -884,6 +887,8 @@ struct Held {
+-     /// `VkQueue` (`SlotShare::posted_unshared`): it holds another queue's batch there whose room
+-     /// came after it was posted while it is on its way ([`unshared_on_their_way`]).
+-     unshared_place: Option<u64>,
++@@ -910,6 +913,8 @@
++     /// that no submitted signal or host set reaches yet, as this pass's look found
++     /// ([`mark_awaited_signals`]): it takes no turn (`queue_turns.rs`, "Awaited signals").
++     signals_awaited: bool,
+ +    /// The reasons a look held it for that the stage trace recorded (`stage_trace.rs`), a bit each.
+ +    traced_reasons: u8,
+  }
+  
+  impl Held {
+-@@ -892,6 +897,15 @@ impl Held {
++@@ -918,6 +923,15 @@
+      /// read from the host's clock while nothing waits.
+      fn held_for(&mut self, reason: HeldFor) {
+          (self.buffer.device().shared().counts).head_held_for(reason);
+@@ -1930,7 +1913,7 @@
+          if self.held_since.is_none() {
+              self.held_since = Some(gpu_time::host_nanos());
+          }
+-@@ -1042,6 +1056,11 @@ impl Scheduler {
++@@ -1069,6 +1083,11 @@
+              let share = &buffer.device().shared().queues[index].share;
+              (index, share.posted_unshared())
+          });
+@@ -1942,7 +1925,7 @@
+          let committed = Committed {
+              buffer: buffer.hold(),
+              queue,
+-@@ -1509,6 +1528,7 @@ fn run(shared: &Arc<SchedulerShared>) {
++@@ -1540,6 +1559,7 @@
+              // that head may go, the wake for it, whose pass is no rescue.
+              let short = short || bound.is_some_and(|left| left < slice);
+              let slice = bound.map_or(slice, |left| left.min(slice));
+@@ -1950,7 +1933,7 @@
+              let on_gpu = shared.nudge.get().filter(|_| shared.gpu_waits(&mut gpu));
+              // The lock of the sleep ([`Sleep`]), under the scheduler's: a waker that found no
+              // pass under way wrote what it asks for before it took it, so its commit or nudge is
+-@@ -1519,12 +1539,19 @@ fn run(shared: &Arc<SchedulerShared>) {
++@@ -1550,12 +1570,19 @@
+              }
+              shared.sleeps.fetch_add(1, Ordering::Relaxed);
+              if let Some(nudge) = on_gpu {
+@@ -1970,7 +1953,7 @@
+              // A waker that marks the state under the scheduler's lock takes it once this lets
+              // go of it, and then the sleep's, which the wait lets go of.
+              drop(state);
+-@@ -1541,6 +1568,11 @@ fn run(shared: &Arc<SchedulerShared>) {
++@@ -1572,6 +1599,11 @@
+                      waited.timed_out()
+                  }
+              };
+@@ -1982,7 +1965,7 @@
+              sleep.asleep = false;
+              drop(sleep);
+              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+-@@ -1674,6 +1706,8 @@ fn round(shared: &SchedulerShared, left: &mut Left<Work>, passed: &mut Passed) -
++@@ -1705,6 +1737,8 @@
+          &mut (&mut *left, &mut *passed),
+          |(left, passed), state, commits| {
+              shared.passes.fetch_add(1, Ordering::Relaxed);
+@@ -1991,7 +1974,7 @@
+              let hand_off = HandOff {
+                  turns: &shared.turns,
+                  context: &shared.handed,
+-@@ -1685,6 +1719,12 @@ fn round(shared: &SchedulerShared, left: &mut Left<Work>, passed: &mut Passed) -
++@@ -1716,6 +1750,12 @@
+                  (&shared.awaits, &hand_off),
+              );
+              shared.took_in(taken);
+@@ -2004,7 +1987,7 @@
+              !passed.exiting && left.is_empty() && !passed.more
+          },
+          |(_, passed)| let_go(shared, passed),
+-@@ -1765,6 +1805,11 @@ fn take_in(state: &mut State, commits: &mut Vec<Committed>, spent: &mut Spent) -
++@@ -1796,6 +1836,11 @@
+                  .took_in_unshared();
+          }
+          let count = batches.len();
+@@ -2016,10 +1999,10 @@
+          let State { order, binary, .. } = &mut *state;
+          let held = batches.into_iter().enumerate().map(|(index, batch)| Held {
+              buffer: buffer.hold(),
+-@@ -1783,6 +1828,7 @@ fn take_in(state: &mut State, commits: &mut Vec<Committed>, spent: &mut Spent) -
+-             held_since: None,
++@@ -1815,6 +1860,7 @@
+              unshared_noted: None,
+              unshared_place: unshared.map(|(_, place)| place),
++             signals_awaited: false,
+ +            traced_reasons: 0,
+          });
+          // Where the device notes queue times, a command buffer committed to an empty line is
+@@ -3118,10 +3101,9 @@
+ +    }
+ +}
+ diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+-index bf9a65c75..41aba4549 100644
+ --- a/crates/metal2vulkan-runtime/src/texture.rs
+ +++ b/crates/metal2vulkan-runtime/src/texture.rs
+-@@ -91,7 +91,7 @@ use super::image_plan::{
++@@ -91,7 +91,7 @@
+  use super::in_place::{self, PagesClass, Refusal, ShadowCause, Verdict};
+  use super::key_hash::KeyMap;
+  use super::linear_plan::{
+@@ -3130,7 +3112,7 @@
+  };
+  use super::memory::{BoundMemory, MemoryClass, Placement, FD_BLOCKS_HANDLE};
+  use super::nan_clear;
+-@@ -138,6 +138,7 @@ use heap_tiled::{FreshDepth, FreshPattern};
++@@ -138,6 +138,7 @@
+  use heap_two_planes::TwoPlaneHeapLayout;
+  use lazy_shadow::{LazyShadow, Over, ShadowRecipe, StorageCell, Stored};
+  use metal2vulkan::bind::{AstcDecode, EtcDecode, ImageViewDesc, PvrtcDecode, TextureFacts};
+@@ -3138,7 +3120,7 @@
+  use metal2vulkan::device::{
+      DeviceDescription, DeviceProfile, DriverFact, FormatSupport, VkFeature,
+  };
+-@@ -209,7 +210,8 @@ mod ycbcr_planes;
++@@ -209,7 +210,8 @@
+  pub(crate) use decoded_twin::TwinRead;
+  pub(crate) use texel_rows::RowsInPlace;
+  use view_shadow::ViewHold;
+@@ -3148,7 +3130,7 @@
+  pub(crate) use ycbcr_planes::KeptTexels;
+  
+  pub(crate) use attached_reads::{
+-@@ -2948,6 +2950,32 @@ impl Device {
++@@ -2963,6 +2965,32 @@
+                  self.host_shadowed(shadowed, (usage, &plan), descriptor, pending)?
+              }
+              Route::Device { holds } => {
+@@ -3181,8 +3163,8 @@
+                  let over = (&*texels, &holds, usage);
+                  match self.alias_over_device(&plan, (descriptor, layout), over, &facts)? {
+                      Ok((image, count)) => {
+-@@ -4641,6 +4669,15 @@ impl Device {
+-         Ok((raw, placement))
++@@ -4660,6 +4688,15 @@
++         Ok((raw, placement, false))
+      }
+  
+ +    /// Let the parked images go whose time is up, or every one where `all` (`Recycler::aged`):
+@@ -3197,7 +3179,7 @@
+      /// Destroy the parked images the recycler let go of, `gone`.
+      fn let_go_parked(&self, gone: recycle::Gone<vk::Image>) {
+          if gone.is_empty() {
+-@@ -6122,6 +6159,7 @@ impl Texture {
++@@ -6142,6 +6179,7 @@
+      /// The buffer's bytes a texture buffer is, or `None` for a texture with an image.
+      pub(super) fn texels(&self) -> Option<&Texels> {
+          match self.stored() {
+@@ -3205,10 +3187,12 @@
+              Stored::Made(Storage::Texels(texels)) => Some(texels),
+              Stored::Made(Storage::Image(_) | Storage::Alias { .. } | Storage::Shadow { .. })
+              | Stored::Unmade(_) => None,
+-@@ -7132,6 +7170,30 @@ impl Texture {
++@@ -7150,6 +7188,30 @@
++         }
++         self.0.heap.as_ref()?;
+          self.heap_place().map(|place| place.size)
+-     }
+- 
+++    }
+++
+ +    /// The bytes placed for this texture's backing image, for a native frontend's
+ +    /// `MTLResource.allocatedSize` accounting. This reports Vulkan storage rather
+ +    /// than Apple's texture layout. Heap textures use their allocated range;
+@@ -3231,12 +3215,10 @@
+ +            Owner::ViewShadow(shadow) => shadow.placement.size(),
+ +            _ => 0,
+ +        }
+-+    }
+-+
++     }
++ 
+      /// `makeAliasable`: a heap texture's bytes may be another resource's from now on. An
+-     /// automatic heap gives its range to the next resource it places; a placement heap's texture
+-     /// is aliasable from the start, so nothing changes. Using the texture after is the program's
+-@@ -7457,6 +7519,10 @@ impl Texture {
++@@ -7477,6 +7539,10 @@
+          id_use: IdUse,
+      ) -> Result<Texture, Error> {
+          self.check_viewable(call)?;
+@@ -3824,15 +3806,14 @@
+      pub(super) fn source(&self) -> (YCbCrPlanes, Range<u64>) {
+          (self.source.0, self.source.1.clone())
+ diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+-index 58e3412af..a8cb6b558 100644
+ --- a/crates/metal2vulkan/src/cache/mod.rs
+ +++ b/crates/metal2vulkan/src/cache/mod.rs
+-@@ -61,7 +61,7 @@ mod tests;
++@@ -62,7 +62,7 @@
+  /// unchanged version, and its bless records the version. Independent of the crate's version and of
+  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+  /// history.
+--pub const SEMANTICS_VERSION: u32 = 2142;
+-+pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2142;
++-pub const SEMANTICS_VERSION: u32 = 2201;
+++pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2201;
+  
+  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+--- a/0065-lower-bfloat-to-bool-with-flush-to-zero.patch
++++ b/0065-lower-bfloat-to-bool-with-flush-to-zero.patch
+@@ -6,8 +6,8 @@
+  /// unchanged version, and its bless records the version. Independent of the crate's version and of
+  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+  /// history.
+--pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2142;
+-+pub const SEMANTICS_VERSION: u32 = 0xC000_0000 | 2142;
++-pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2201;
+++pub const SEMANTICS_VERSION: u32 = 0xC000_0000 | 2201;
+ 
+  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

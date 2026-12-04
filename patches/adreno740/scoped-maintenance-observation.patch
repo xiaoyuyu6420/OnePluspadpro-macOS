@@ -1,0 +1,30 @@
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -598,6 +598,8 @@
+         native_adreno_maint_kind[k][2]=native_adreno_maint_kind[k][2]+(kind_count_[k]-kind_work_[k]);
+     return kIOReturnSuccess;
+ }
++/* Counts only successfully completed scoped maintenance on this board. */
++extern "C" { uint64_t opd2404_scoped_maintenance[4]; }
+ IOReturn NativeAdrenoVm::publishMappedScoped(const uint64_t *import_handles,size_t import_count)
+ {
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+@@ -620,7 +622,8 @@
+         noteKind(m.kind,m.memory->bytes());
+     }
+     native_adreno_maint_walk[1]=native_adreno_maint_walk[1]+visited;
+-    (void)skipped_imports;
++    __atomic_fetch_add(&opd2404_scoped_maintenance[0],1,__ATOMIC_RELAXED);
++    __atomic_fetch_add(&opd2404_scoped_maintenance[1],skipped_imports,__ATOMIC_RELAXED);
+     native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+(uint32_t)submit_skips_;
+     for(unsigned k=0;k<NativeAdrenoKindCount;++k)
+         native_adreno_maint_kind[k][2]=native_adreno_maint_kind[k][2]+(kind_count_[k]-kind_work_[k]);
+@@ -665,6 +668,8 @@
+         ++visited;
+         if(m.memory->acquireDeviceWrites(0,m.memory->bytes(),NativeAdrenoPhaseComplete))return fail(ArmSmmu4KIoError);
+     }
++    __atomic_fetch_add(&opd2404_scoped_maintenance[2],1,__ATOMIC_RELAXED);
++    __atomic_fetch_add(&opd2404_scoped_maintenance[3],write_count,__ATOMIC_RELAXED);
+     native_adreno_maint_walk[4]=native_adreno_maint_walk[4]+visited;
+     native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+(uint32_t)complete_skips_;
+     return kIOReturnSuccess;

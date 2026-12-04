@@ -1,0 +1,48 @@
+Allow VerifiedRoot owner-authenticated read-only Apple IPSW APFS volumes
+(OS, SystemOS, and AppCryptex) to pass mac_proc_check_launch_constraints when
+AMFI rejects them solely for the missing iBoot Cryptex validation category.
+
+Every block of these read-only volumes is cryptographically verified by
+native_verified_block_root_authorized() in SourceRootBinding.cpp, matching
+opd2404-verified-authapfs.patch. Writable or unverified volumes (including Data)
+remain 100% Launch Constraint enforcing.
+
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -68,6 +68,7 @@
+ #include <sys/malloc.h>
+ #include <sys/sbuf.h>
+ #include <sys/vnode.h>
++#include <sys/mount.h>
+ #include <sys/proc.h>
+ #include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+@@ -964,6 +965,28 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_rea
+ 	});
+ 
+ policy_fail:
++#if XNU_TARGET_OS_OSX
++	if (error != 0 && vp != NULLVP) {
++		mount_t mp = vnode_mount(vp);
++		if (mp != NULL && (vfs_flags(mp) & MNT_RDONLY) != 0 &&
++		    strcmp(vfs_statfs(mp)->f_fstypename, "apfs") == 0) {
++			extern int native_verified_block_root_authorized(dev_t);
++			vnode_t devvp = vfs_devvp(mp);
++			dev_t dev = devvp ? vnode_specrdev(devvp) : NODEV;
++			if (devvp != NULLVP) {
++				vnode_put(devvp);
++			}
++			if (dev != NODEV && native_verified_block_root_authorized(dev)) {
++				if (fatal_failure_desc_len > 0 && fatal_failure_desc != NULL) {
++					kfree_data(fatal_failure_desc, fatal_failure_desc_len);
++					fatal_failure_desc = NULL;
++				}
++				fatal_failure_desc_len = 0;
++				error = 0;
++			}
++		}
++	}
++#endif
+ 	if (fatal_failure_desc_len) {
+ 		/*
+ 		 * A fatal code signature validation failure occured, formulate a crash

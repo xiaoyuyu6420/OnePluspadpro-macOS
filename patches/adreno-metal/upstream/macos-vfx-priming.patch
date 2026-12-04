@@ -1,0 +1,86 @@
+From 3f84e69cd25227000032e5f5bb251012bb36e715 Mon Sep 17 00:00:00 2001
+From: RinnRei <Oo40469600@outlook.com>
+Date: Wed, 18 Nov 2026 02:28:16 +0800
+Subject: [PATCH] Shader Cache: Link the installed macOS VFX treatment function
+
+---
+ PrimeShaders.h | 38 ++++++++++++++++++++++++++++++++++++++
+ README.md      |  2 ++
+ 2 files changed, 40 insertions(+)
+
+diff --git a/PrimeShaders.h b/PrimeShaders.h
+index 7e52bf1..c829c0b 100644
+--- a/PrimeShaders.h
++++ b/PrimeShaders.h
+@@ -345,6 +345,24 @@ static MTLVertexDescriptor *vertexInputs(id<MTLFunction> function) {
+     return descriptor;
+ }
+ 
++#if TARGET_OS_OSX
++static bool needsSystemTreatments(const std::string &path, MTLRenderPipelineDescriptor *descriptor, NSError *error) {
++    return (path == "/System/Library/ExtensionKit/Extensions/DynamicBackgroundPosterExtension.appex/Contents/Resources/default.metallib" ||
++            path == "/System/Library/PrivateFrameworks/CinematicCommunication.framework/Versions/A/Resources/default.metallib") &&
++           [descriptor.fragmentFunction.name hasPrefix:@"vfx_custom_shader_"] &&
++           [error.localizedDescription containsString:@"NeedsInput(LinkedFunction { symbol: \"vfx::api::applySystemTreatments\" })"];
++}
++
++static id<MTLFunction> systemTreatments(id<MTLDevice> device) {
++    // These system fragment shaders import the native macOS VFX library's visible export.
++    NSURL *url = [NSURL fileURLWithPath:@"/System/Library/PrivateFrameworks/VFX.framework/Versions/A/Resources/default.metallib"];
++    id<MTLLibrary> library = [device newLibraryWithURL:url error:nil];
++    unsigned specialized = 0;
++    id<MTLFunction> function = defaultFunction(library, @"vfx::api::applySystemTreatments", specialized);
++    return function.functionType == MTLFunctionTypeVisible ? function : nil;
++}
++#endif
++
+ // One library: every function it names, in its order; returns the log line.
+ static std::string library(id<MTLDevice> device, const std::string &path, const std::string &current, const std::set<std::string> &bad,
+                            const std::string &functionsPath, const std::set<std::string> &functionsDone,
+@@ -364,6 +382,10 @@ static std::string library(id<MTLDevice> device, const std::string &path, const
+         id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:@(path.c_str())] error:&error];
+         native_prime_compiling = 0;
+         if (!lib) return path + " library refused: " + (error ? error.localizedDescription.UTF8String : "no error");
++#if TARGET_OS_OSX
++        id<MTLFunction> vfx = nil;
++        bool lookedUpVfx = false;
++#endif
+         NSArray<NSString *> *names = lib.functionNames;
+         NSArray<NSString *> *entries = [lib respondsToSelector:@selector(nb_primeFunctionNames)] ? [(NSObject *)lib nb_primeFunctionNames] : names;
+         for (NSString *name in entries) {
+@@ -417,6 +439,22 @@ static std::string library(id<MTLDevice> device, const std::string &path, const
+                             error = nil;
+                             ok = [device newRenderPipelineStateWithDescriptor:d error:&error] != nil;
+                         }
++#if TARGET_OS_OSX
++                        if (!ok && needsSystemTreatments(path, d, error)) {
++                            if (!lookedUpVfx) {
++                                vfx = systemTreatments(device);
++                                lookedUpVfx = true;
++                            }
++                            if (vfx) {
++                                MTLLinkedFunctions *linked = [MTLLinkedFunctions linkedFunctions];
++                                linked.functions = @[vfx];
++                                d.fragmentLinkedFunctions = linked;
++                                error = nil;
++                                ok = [device newRenderPipelineStateWithDescriptor:d error:&error] != nil;
++                                if (ok) ++linkedMade;
++                            }
++                        }
++#endif
+                         // The render server's framebuffer is half-float (RGhA) on this board: its pipelines draw into RGBA16Float, a state
+                         // of its own to Turnip, so the same pair is made for it too.
+                         if (ok) {
+diff --git a/README.md b/README.md
+index 5798183..09c6b66 100644
+--- a/README.md
++++ b/README.md
+@@ -72,6 +72,8 @@ On iPadOS, the render server compiles the inventory while idle. The build embeds
+ 
+ The macOS worker prevents automatic display and system sleep while compiling and releases both assertions when the task completes, stops or fails. Closing the app leaves protection with the running worker.
+ 
++On macOS, priming links the installed VFX framework's visible treatment function when the system dynamic wallpaper or CinematicCommunication shader reports that specific missing symbol.
++
+ ### System shader cache (macOS)
+ 
+ The kernel creates `/private/var/tmp/NativeAdrenoMetal.cache` for `_windowserver`, with mode 0755, and exposes it read-only at `/Library/GPUBundles/NativeAdrenoMetal.cache`. The authorized Shader Cache worker and the render server publish readable, versioned entries there. Other clients consult this layer after their own caches.

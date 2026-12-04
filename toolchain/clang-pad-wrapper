@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Keep every kernel archive on the selected profile and Apple's kernel PAC ABI.
+set -euo pipefail
+prefix=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
+real=${CROSS_CLANG:-$prefix/llvm/bin/clang}
+target=${DARWIN_TRIPLE:-arm64-apple-ios17.0}
+if [[ -n ${UNIXNU_XNU_ARCH:-} && -n ${UNIXNU_IOS_VERSION:-} ]]; then
+    target="${UNIXNU_XNU_ARCH}-apple-ios${UNIXNU_IOS_VERSION}"
+fi
+arch=${target%%-*}
+kernel=0
+previous=""
+arguments=()
+for argument in "$@"; do
+    if [[ $previous == -target || $previous == --target ]]; then
+        arch=${argument%%-*}
+    elif [[ $previous == -arch ]]; then
+        arch=$argument
+    fi
+    [[ $argument == --target=* ]] && arch=${argument#--target=} && arch=${arch%%-*}
+    [[ $argument == -mkernel ]] && kernel=1
+    if [[ $argument != -mno-implicit-sme ]]; then
+        arguments+=("$argument")
+    fi
+    previous=$argument
+done
+extra=( -mllvm -disable-atexit-based-global-dtor-lowering )
+if [[ $kernel == 1 && $arch == arm64e ]]; then
+    extra+=( -fptrauth-function-pointer-type-discrimination )
+fi
+if [[ $kernel == 1 ]]; then
+    case ${UNIXNU_XNU_TARGET:-ios} in
+        macosx)
+            extra+=( -DXNU_TARGET_OS_OSX=1 )
+            if [[ $arch == arm64e ]]; then
+                extra+=( -Xclang -fptrauth-block-descriptor-pointers )
+            fi ;;
+        ios) extra+=( -DXNU_TARGET_OS_IOS=1 ) ;;
+    esac
+fi
+exec "$real" -target "$target" "${extra[@]}" "${arguments[@]}"

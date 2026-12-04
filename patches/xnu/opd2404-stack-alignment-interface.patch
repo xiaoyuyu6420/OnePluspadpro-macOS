@@ -1,0 +1,23 @@
+Expose the actual native stack alignment to the pinned XnuPrelink AMFI site.
+Keep the original 16 KiB stack allocation and guard behavior.
+
+--- a/osfmk/kern/stack.c
++++ b/osfmk/kern/stack.c
+@@ -154,6 +154,9 @@
+ static vm_offset_t stack_alloc_internal(void);
+ static void stack_free_stack(vm_offset_t);
+ 
++/* XnuPrelink's reviewed AMFI stack-room check reads this alignment shift. */
++__attribute__((used)) SECURITY_READ_ONLY_LATE(uint32_t) unixnu_kernel_stack_shift;
++
+ static void
+ stack_init(void)
+ {
+@@ -175,6 +178,7 @@
+ 
+ 	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
+ 	kernel_stack_mask = ~stack_addr_mask;
++	unixnu_kernel_stack_shift = (uint32_t)__builtin_ctzl(stack_addr_mask + 1);
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, stack_init);
+ 

@@ -1,0 +1,23 @@
+private/
+sources/
+out/
+__pycache__/
+.cache/
+build/
+drivers/*/target/
+local.toml
+unixnu.local.toml
+*.pyc
+.DS_Store
+
+# Local binding, raw inputs, reports, and deployment outputs
+/device.json
+/setup-host.json
+/evidence/
+**/obj/
+*.ipsw
+*.img
+*.fat
+*.mbn
+*.dtbo
+*.dtb

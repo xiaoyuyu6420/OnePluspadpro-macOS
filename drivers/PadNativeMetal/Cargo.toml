@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "schema/rust",
+    "rust/metal-plan",
+    "rust/backend-xnu-adreno",
+    "rust/native-metal-v2-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+panic = "unwind"
+debug = 1
+lto = "fat"
+codegen-units = 1

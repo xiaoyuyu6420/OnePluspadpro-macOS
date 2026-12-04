@@ -1,0 +1,27 @@
+Exclude the original global DockChannel serial match on OPD2404.
+The board has no provider for the Apple DockChannel transport.
+
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -3928,6 +3928,21 @@
+ 		do {
+ 			client = NULL;
+ 			isDext = (NULL != match->getObject(gIOUserServerNameKey));
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++			// The original DockChannel serial dext matches global resources,
++			// without a provider for its Apple transport on OPD2404.
++			if (this == gIOUserResources && isDext) {
++				const OSString *bundle = OSDynamicCast(OSString, match->getObject(gIOModuleIdentifierKey));
++				const OSString *server = OSDynamicCast(OSString, match->getObject(gIOUserServerNameKey));
++				const OSString *userClass = OSDynamicCast(OSString, match->getObject(gIOUserClassKey));
++				if (bundle && bundle->isEqualTo("com.apple.DriverKit-IOUserDockChannelSerial")
++				    && server && server->isEqualTo("com.apple.IOUserDockChannelSerial")
++				    && userClass && userClass->isEqualTo("IOUserDockChannelSerial")) {
++					IOLog("OPD2404: DockChannel serial transport unavailable\n");
++					break;
++				}
++			}
++#endif
+ 			if (isDext && !(kIODKEnable & gIODKDebug)) {
+ 				continue;
+ 			}

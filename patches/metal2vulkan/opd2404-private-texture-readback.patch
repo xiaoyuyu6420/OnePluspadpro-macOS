@@ -1,0 +1,14 @@
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4143,10 +4143,7 @@ impl TextureInner {
+         bytes_per_image: u64,
+     ) -> Result<Option<Transfer>, Error> {
+         let d = &self.descriptor;
+-        if matches!(
+-            d.storage_mode,
+-            StorageMode::Private | StorageMode::Memoryless
+-        ) {
++        if matches!(d.storage_mode, StorageMode::Memoryless) {
+             return Err(Error::Refused(Refusal::TextureBytesPrivate));
+         }
+         let unit = self.unit.ok_or(Error::Unsupported(Gap::TextureBytes {

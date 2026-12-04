@@ -1,0 +1,7 @@
+# Transitional shared hardware description only. No SM8550 GPU or platform
+# power component is selected; the board overrides CPU identities and enablement.
+[[source]]
+name = "sm8550"
+kind = "soc"
+git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
+commit = "23b2049fcd9e30356161def84231334fb55ecca9"
